@@ -75,14 +75,24 @@ export async function attachFile(page, filePath) {
   //    which breaks whenever ChatGPT renames the button/menuitem (it did — the menu
   //    click stopped emitting a filechooser, hanging the 30s wait). Mirror the
   //    hidden-input approach already proven in lib/sources.mjs.
-  const nonImage = page.locator('input[type="file"]:not([accept="image/*"])');
-  const fileInput = (await nonImage.count()) > 0 ? nonImage.first() : page.locator('input[type="file"]').first();
-  if ((await fileInput.count()) > 0) {
+  //    The input can exist before the composer listens to it: twice on 2026-09-21 a
+  //    freshly loaded page ignored the first setInputFiles (no chip, nothing uploaded)
+  //    and a plain rerun of the same submission worked. So re-find the input and try
+  //    again before falling back. No chip means the change was not handled, so a
+  //    retry cannot attach the file twice.
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const nonImage = page.locator('input[type="file"]:not([accept="image/*"])');
+    const fileInput = (await nonImage.count()) > 0 ? nonImage.first() : page.locator('input[type="file"]').first();
+    if ((await fileInput.count()) === 0) {
+      await page.waitForTimeout(2000);
+      continue;
+    }
     await fileInput.setInputFiles(resolved).catch(() => {});
-    if (await chipVisible(15000)) {
+    if (await chipVisible(attempt === 0 ? 15000 : 20000)) {
       await page.waitForTimeout(1000);
       return;
     }
+    await page.waitForTimeout(3000);
   }
 
   // 2) Fallback: explicit menu → filechooser (older/explicit UI), bounded so a broken
