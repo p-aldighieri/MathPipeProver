@@ -18,7 +18,7 @@ import {
   openSourcesTab, openChatsTab, listSources, sourceExists,
   addSource, removeSource,
 } from "./lib/sources.mjs";
-import { attachFile, clearComposerAttachments } from "./lib/attachments.mjs";
+import { attachFile, clearComposerAttachments, assertAttachmentBudget } from "./lib/attachments.mjs";
 import { respectSubmitGap, recordSubmit } from "./lib/throttle.mjs";
 import {
   latestAssistantText, assistantTurnHasCopyButton, isInterimAssistantText,
@@ -54,6 +54,8 @@ Options:
   --request-file PATH          Request markdown file produced by external_agent.
   --response-file PATH         Response markdown file to write back for resume.
   --attach-file PATH           Extra chat attachment to upload with the request. Repeatable.
+                               At most 3 (the model opens 4 files per message,
+                               request included); send more in a follow-up.
   --chat-url URL              Existing chat URL to reopen for recovery.
   --chat-url-file PATH         Optional file to write the submitted chat URL.
   --log-json PATH              Optional JSON session log path.
@@ -412,6 +414,9 @@ async function runSubmit(page, args) {
     throw new Error("submit requires --request-file and --response-file.");
   }
 
+  // Refuse before navigating or attaching: files past the per-message budget are
+  // dropped silently by ChatGPT (see lib/attachments.mjs).
+  assertAttachmentBudget([args.requestFile, ...args.attachFiles]);
   const requestText = await fs.readFile(args.requestFile, "utf8");
   const submissionPrompt = buildAttachmentPrompt(args.requestFile, args.attachFiles);
   const submittedAt = new Date().toISOString();

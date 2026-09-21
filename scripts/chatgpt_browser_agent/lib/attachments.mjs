@@ -25,9 +25,36 @@
  *   clearComposerAttachments(page) -> void
  *       Click every "Remove file" button in the composer to drop all
  *       draft attachments. Safe to call on an empty composer (no-op).
+ *
+ *   assertAttachmentBudget(filePaths) -> void
+ *       Throw if one message would carry more files than the model reads.
+ *
+ * ## Four files per message
+ *
+ * On 2026-09-21 a GPT-6 Pro chat was sent seven files (the request plus six
+ * inputs). Every chip rendered and the send went through, but the model could
+ * open only the first four in attachment order — the request and three inputs —
+ * and reported the other three missing, whatever their size. Nothing in the UI
+ * shows the drop, so the budget is enforced before anything is attached: split
+ * a larger input set across a follow-up message in the same chat.
+ * MPP_MAX_ATTACHMENTS overrides the limit if ChatGPT raises it.
  */
 
 import path from 'node:path';
+
+export const MAX_ATTACHMENTS_PER_MESSAGE =
+  Number.parseInt(process.env.MPP_MAX_ATTACHMENTS || '', 10) || 4;
+
+export function assertAttachmentBudget(filePaths) {
+  if (filePaths.length <= MAX_ATTACHMENTS_PER_MESSAGE) return;
+  const names = filePaths.map((item) => path.basename(item));
+  throw new Error(
+    `This message would carry ${filePaths.length} files (${names.join(', ')}), but the model `
+    + `opens only the first ${MAX_ATTACHMENTS_PER_MESSAGE} and silently drops the rest. `
+    + `Attach at most ${MAX_ATTACHMENTS_PER_MESSAGE - 1} inputs besides the request, and send `
+    + `the others in a follow-up message to the same chat.`,
+  );
+}
 
 export async function attachFile(page, filePath) {
   const resolved = path.resolve(filePath);
