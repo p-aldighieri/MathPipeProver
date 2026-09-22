@@ -65,6 +65,8 @@ Options:
                                safe clears visible text and attachments.
                                storage also removes ChatGPT draft storage keys
                                and reloads before model selection.
+  --inline-request             Put the request text in the message body instead of
+                               attaching it; only --attach-file files are uploaded.
   --return-after-submit        Submit and write chat URL/log, then return without
                                waiting for the assistant response.
   --deep-research              Submit via ChatGPT Deep Research mode instead of
@@ -108,6 +110,7 @@ function parseArgs(argv) {
     pageMode: "new",
     clearDraft: "safe",
     returnAfterSubmit: false,
+    inlineRequest: false,
     deepResearch: false,
   };
 
@@ -162,6 +165,8 @@ function parseArgs(argv) {
       if (!["safe", "storage", "off"].includes(args.clearDraft)) {
         throw new Error("--clear-draft must be 'safe', 'storage', or 'off'.");
       }
+    } else if (token === "--inline-request") {
+      args.inlineRequest = true;
     } else if (token === "--return-after-submit") {
       args.returnAfterSubmit = true;
     } else if (token === "--deep-research") {
@@ -283,6 +288,18 @@ function buildAttachmentPrompt(requestFile, attachFiles) {
     "Use the durable project sources when relevant.",
     "Return only the substantive markdown answer for the role.",
   ].join("\n");
+}
+
+// With --inline-request the request itself is the message and only the
+// supporting files are attached. On 2026-09-22, submissions whose attachments
+// totalled about 300 KB of text lost files silently, the request most often:
+// the model saw the supporting files and asked for its instructions.
+function buildInlinePrompt(requestText, attachFiles) {
+  const extraNames = attachFiles.map((item) => path.basename(item));
+  const attachmentLine = extraNames.length > 0
+    ? `Supporting files attached to this message: ${extraNames.map((name) => `\`${name}\``).join(", ")}.`
+    : "There are no supporting attachments.";
+  return `${requestText.trim()}\n\n---\n${attachmentLine}`;
 }
 
 // Assistant-text reading, stability polling, and clipboard extraction
@@ -416,9 +433,24 @@ async function runSubmit(page, args) {
 
   // Refuse before navigating or attaching: files past the per-message budget are
   // dropped silently by ChatGPT (see lib/attachments.mjs).
-  assertAttachmentBudget([args.requestFile, ...args.attachFiles]);
+  assertAttachmentBudget(args.inlineRequest ? args.attachFiles : [args.requestFile, ...args.attachFiles]);
   const requestText = await fs.readFile(args.requestFile, "utf8");
-  const submissionPrompt = buildAttachmentPrompt(args.requestFile, args.attachFiles);
+  // Size warning: around 300 KB of attached text, files were dropped silently
+  // (2026-09-22); below about 200 KB every submission kept all of them.
+  {
+    const attached = args.inlineRequest ? args.attachFiles : [args.requestFile, ...args.attachFiles];
+    let bytes = 0;
+    for (const f of attached) { try { bytes += (await fs.stat(f)).size; } catch { /* reported later */ } }
+    const pdfBytes = (await Promise.all(attached.filter((f) => /\.pdf$/i.test(f)).map((f) => fs.stat(f).then((s) => s.size).catch(() => 0)))).reduce((a, b) => a + b, 0);
+    const textBytes = bytes - pdfBytes;
+    if (textBytes > 200 * 1024) {
+      console.error(`WARNING: ${Math.round(textBytes / 1024)} KB of attached text (plus ${Math.round(pdfBytes / 1024)} KB of PDF). ` +
+        "Above about 200 KB ChatGPT has dropped attachments without notice; trim the inputs, and prefer --inline-request.");
+    }
+  }
+  const submissionPrompt = args.inlineRequest
+    ? buildInlinePrompt(requestText, args.attachFiles)
+    : buildAttachmentPrompt(args.requestFile, args.attachFiles);
   const submittedAt = new Date().toISOString();
   const logPath = args.logJson || args.responseFile.replace(/\.md$/i, "_session.json");
   const effortLabel = args.deepResearch ? EFFORT_LABEL_DR : EFFORT_LABEL;
@@ -433,7 +465,7 @@ async function runSubmit(page, args) {
   } else {
     await ensureExtendedPro(page);
   }
-  await attachFileToComposer(page, args.requestFile);
+  if (!args.inlineRequest) await attachFileToComposer(page, args.requestFile);
   for (const attachmentPath of args.attachFiles) {
     await attachFileToComposer(page, attachmentPath);
   }
