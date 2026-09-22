@@ -18,7 +18,10 @@ import {
   openSourcesTab, openChatsTab, listSources, sourceExists,
   addSource, removeSource,
 } from "./lib/sources.mjs";
-import { attachFile, clearComposerAttachments, assertAttachmentBudget } from "./lib/attachments.mjs";
+import {
+  attachFile, clearComposerAttachments, assertAttachmentBudget,
+  assertAttachmentsReady, missingSentAttachments,
+} from "./lib/attachments.mjs";
 import { respectSubmitGap, recordSubmit } from "./lib/throttle.mjs";
 import {
   latestAssistantText, assistantTurnHasCopyButton, isInterimAssistantText,
@@ -248,7 +251,7 @@ async function verifySources(page, expectedPresent, expectedAbsent, waitForLogin
 // clickSourceActionsByName + removeSource (with confirmation dialog handling)
 // live in lib/sources.mjs.
 
-async function submitPrompt(page, requestText, { deepResearch = false } = {}) {
+async function submitPrompt(page, requestText, { deepResearch = false, attachments = [] } = {}) {
   // Wrapper-specific orchestration: ensure Chats tab is active (sources flow
   // may have left us on the Sources tab), submit via lib primitives, then
   // wait for the conversation route to appear. DR prompts are appended so
@@ -257,6 +260,7 @@ async function submitPrompt(page, requestText, { deepResearch = false } = {}) {
   await openChatsTab(page);
   const composer = await fillComposer(page, requestText, { verify: true, append: deepResearch });
   await assertModeBeforeSend(page, { deepResearch });
+  await assertAttachmentsReady(page, attachments);
 
   const currentUrl = page.url();
   await clickSend(page, composer);
@@ -465,13 +469,21 @@ async function runSubmit(page, args) {
   } else {
     await ensureExtendedPro(page);
   }
-  if (!args.inlineRequest) await attachFileToComposer(page, args.requestFile);
-  for (const attachmentPath of args.attachFiles) {
+  const attachments = args.inlineRequest ? args.attachFiles : [args.requestFile, ...args.attachFiles];
+  for (const attachmentPath of attachments) {
     await attachFileToComposer(page, attachmentPath);
   }
-  const chatUrl = await submitPrompt(page, submissionPrompt, { deepResearch: args.deepResearch });
+  const chatUrl = await submitPrompt(page, submissionPrompt, { deepResearch: args.deepResearch, attachments });
   recordSubmit(pacingKey);
   await writeTextFileIfSet(args.chatUrlFile, chatUrl);
+  // The definitive check: what the sent message carries. Exit 6 tells the caller
+  // to send the missing files into the same chat as a follow-up.
+  const missingAttachments = await missingSentAttachments(page, attachments);
+  if (missingAttachments.length > 0) {
+    console.error(`ERROR: the sent message does not carry ${missingAttachments.join(", ")}. ` +
+      `Send ${missingAttachments.length === 1 ? "it" : "them"} to ${chatUrl} as a follow-up message.`);
+    process.exitCode = 6;
+  }
 
   if (args.returnAfterSubmit) {
     await writeJsonLog(logPath, {
@@ -489,13 +501,14 @@ async function runSubmit(page, args) {
       draft_cleanup: draftCleanup,
       chat_url_file: args.chatUrlFile ? path.resolve(args.chatUrlFile) : "",
       attachment_files: args.attachFiles.map((item) => path.resolve(item)),
+      missing_attachments: missingAttachments,
       submission_prompt: submissionPrompt,
       submitted_at: submittedAt,
       request_chars: requestText.length,
     });
     console.log(JSON.stringify({
       command: "submit",
-      status: "submitted",
+      status: missingAttachments.length > 0 ? "submitted_missing_attachments" : "submitted",
       chat_url: chatUrl,
       chat_url_file: args.chatUrlFile || "",
       response_file: path.resolve(args.responseFile),

@@ -13,21 +13,41 @@
  *   for (const path of supportingFiles) {
  *     await attachFile(page, path);          // optional extras
  *   }
- *   // then fillComposer + clickSend from lib/composer.mjs
+ *   // then fillComposer, assertAttachmentsReady, clickSend, and
+ *   // missingSentAttachments once the message is sent
  *
  * ## Public API
  *
  *   attachFile(page, filePath) -> void
- *       Click "Add files and more" → "Add photos & files" menuitem,
- *       set the chosen file via the file chooser, wait for the
- *       filename chip to appear in the composer (30s timeout).
+ *       Set the file on the composer's file input (menu → file chooser as a
+ *       fallback) and wait until its upload has finished and its tile stayed;
+ *       retries a file whose tile vanished. Throws if it never sticks.
  *
  *   clearComposerAttachments(page) -> void
- *       Click every "Remove file" button in the composer to drop all
- *       draft attachments. Safe to call on an empty composer (no-op).
+ *       Click every "Remove file N: <name>" button in the composer to drop
+ *       all draft attachments. Safe to call on an empty composer (no-op).
  *
  *   assertAttachmentBudget(filePaths) -> void
  *       Throw if one message would carry more files than the model reads.
+ *
+ *   assertAttachmentsReady(page, filePaths) -> void
+ *       Right before Send: every file's tile is in the composer with its upload
+ *       finished (re-attaching any that vanished), and no other tile is there.
+ *
+ *   missingSentAttachments(page, filePaths) -> string[]
+ *       Right after Send: the names that the sent message does not carry.
+ *
+ * ## Uploads can fail after the tile appears
+ *
+ * A file's tile appears in the composer at once, with a progress ring, while it
+ * uploads and is processed. On 2026-09-22 processing failed intermittently: ChatGPT
+ * showed an "Unknown error occurred" toast and removed the tile a few seconds later,
+ * and a plain-reader gate went out without the paper it was to be read against.
+ * attachFile therefore waits until the upload has finished and the tile has stayed,
+ * and retries a file whose tile vanished. Tiles are `form [role="group"]` elements
+ * labelled with the file name (verified 2026-09-22); their remove buttons read
+ * "Remove file N: <name>" and sit under the tile's own click target, so they are
+ * clicked through the DOM.
  *
  * ## Four files per message
  *
@@ -56,64 +76,159 @@ export function assertAttachmentBudget(filePaths) {
   );
 }
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const tileSelector = (baseName) => `form [role="group"][aria-label=${JSON.stringify(baseName)}]`;
+
+/** The composer tile of one file: 'absent', 'uploading' (progress ring shown) or 'ready'. */
+async function tileState(page, baseName) {
+  return page.evaluate((selector) => {
+    const tile = document.querySelector(selector);
+    if (!tile) return 'absent';
+    const ring = [...tile.querySelectorAll('svg circle[stroke-dasharray]')]
+      .some((circle) => circle.getClientRects().length > 0);
+    return ring ? 'uploading' : 'ready';
+  }, tileSelector(baseName));
+}
+
+/** Names on the composer's attachment tiles. */
+async function composerTileNames(page) {
+  return page.evaluate(() => [...document.querySelectorAll('form [role="group"][aria-label]')]
+    .filter((tile) => tile.querySelector('button[aria-label^="Remove file"]'))
+    .map((tile) => tile.getAttribute('aria-label')));
+}
+
+/**
+ * Wait for one file's upload to settle. Returns 'ready' once the tile has shown no
+ * progress ring for two consecutive polls, 'failed' if a tile that appeared was
+ * removed, and 'never' if no tile appeared within appearMs.
+ */
+async function waitForUpload(page, baseName, { appearMs = 20000, settleMs = 180000 } = {}) {
+  const started = Date.now();
+  let seen = false;
+  let readyPolls = 0;
+  while (Date.now() - started < settleMs) {
+    const state = await tileState(page, baseName);
+    if (state === 'absent') {
+      if (seen) return 'failed';
+      if (Date.now() - started > appearMs) return 'never';
+      readyPolls = 0;
+    } else {
+      seen = true;
+      readyPolls = state === 'ready' ? readyPolls + 1 : 0;
+      if (readyPolls >= 2) return 'ready';
+    }
+    await sleep(750);
+  }
+  return seen ? 'uploading' : 'never';
+}
+
+async function setComposerFile(page, resolved) {
+  const inForm = page.locator('form input[type="file"]');
+  const nonImage = page.locator('input[type="file"]:not([accept="image/*"])');
+  const input = (await inForm.count()) > 0 ? inForm.first()
+    : (await nonImage.count()) > 0 ? nonImage.first() : page.locator('input[type="file"]').first();
+  if ((await input.count()) === 0) return false;
+  await input.setInputFiles(resolved).catch(() => {});
+  return true;
+}
+
 export async function attachFile(page, filePath) {
   const resolved = path.resolve(filePath);
   const baseName = path.basename(resolved);
+  const outcomes = [];
 
-  const chipVisible = async (timeout) => {
-    try {
-      await page.getByText(baseName, { exact: true }).first().waitFor({ state: 'visible', timeout });
-      return true;
-    } catch {
-      return false;
-    }
-  };
-
-  // 1) Hidden file-input fast path. The "Add photos & files" menuitem just forwards a
-  //    click to a hidden <input type="file"> in the composer; driving that input
-  //    directly with setInputFiles is far more robust than the menu→filechooser event,
-  //    which breaks whenever ChatGPT renames the button/menuitem (it did — the menu
-  //    click stopped emitting a filechooser, hanging the 30s wait). Mirror the
-  //    hidden-input approach already proven in lib/sources.mjs.
-  //    The input can exist before the composer listens to it: twice on 2026-09-21 a
-  //    freshly loaded page ignored the first setInputFiles (no chip, nothing uploaded)
-  //    and a plain rerun of the same submission worked. So re-find the input and try
-  //    again before falling back. No chip means the change was not handled, so a
-  //    retry cannot attach the file twice.
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    const nonImage = page.locator('input[type="file"]:not([accept="image/*"])');
-    const fileInput = (await nonImage.count()) > 0 ? nonImage.first() : page.locator('input[type="file"]').first();
-    if ((await fileInput.count()) === 0) {
-      await page.waitForTimeout(2000);
+  // 1) The hidden file input in the composer form. Driving it with setInputFiles is
+  //    far more robust than the menu→filechooser event, which broke whenever
+  //    ChatGPT renamed the button/menuitem. A freshly loaded page can ignore the
+  //    first setInputFiles (no tile appears), and an upload can fail after its tile
+  //    appears (see the header); both are retried. No tile means nothing was
+  //    uploaded, so a retry cannot attach the file twice.
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    if (!(await setComposerFile(page, resolved))) {
+      outcomes.push('no file input');
+      await sleep(2000);
       continue;
     }
-    await fileInput.setInputFiles(resolved).catch(() => {});
-    if (await chipVisible(attempt === 0 ? 15000 : 20000)) {
-      await page.waitForTimeout(1000);
-      return;
+    const outcome = await waitForUpload(page, baseName);
+    if (outcome === 'ready') return;
+    outcomes.push(outcome);
+    if (outcome === 'uploading') break;
+    if (outcome === 'failed') {
+      console.error(`WARNING: ChatGPT removed ${baseName} after uploading it; retrying (${attempt + 1}/4).`);
+      await sleep(5000 * (attempt + 1));
     }
-    await page.waitForTimeout(3000);
   }
 
-  // 2) Fallback: explicit menu → filechooser (older/explicit UI), bounded so a broken
-  //    menu fails fast instead of hanging the full default timeout.
-  const addButton = page.getByRole('button', { name: 'Add files and more', exact: true }).first();
-  await addButton.click();
-  const [chooser] = await Promise.all([
-    page.waitForEvent('filechooser', { timeout: 10000 }),
-    page.getByRole('menuitem', { name: /Add photos & files/i }).click(),
-  ]);
-  await chooser.setFiles(resolved);
+  // 2) Fallback: explicit menu → filechooser (older/explicit UI), bounded so a
+  //    broken menu fails fast instead of hanging the full default timeout.
+  if (!outcomes.includes('uploading')) {
+    try {
+      const addButton = page.getByRole('button', { name: 'Add files and more', exact: true }).first();
+      await addButton.click();
+      const [chooser] = await Promise.all([
+        page.waitForEvent('filechooser', { timeout: 10000 }),
+        page.getByRole('menuitem', { name: /Add photos & files/i }).click(),
+      ]);
+      await chooser.setFiles(resolved);
+      const outcome = await waitForUpload(page, baseName);
+      if (outcome === 'ready') return;
+      outcomes.push(`menu: ${outcome}`);
+    } catch (error) {
+      outcomes.push(`menu: ${String(error.message).split('\n')[0]}`);
+    }
+  }
+  throw new Error(`Could not attach ${baseName} to the composer (${outcomes.join('; ')}).`);
+}
 
-  await page.getByText(baseName, { exact: true }).first().waitFor({ state: 'visible', timeout: 30000 });
-  await page.waitForTimeout(1000);
+/**
+ * Last check before Send: every file's upload has finished and its tile is still
+ * there, re-attaching any whose tile vanished, and the composer holds no other file.
+ */
+export async function assertAttachmentsReady(page, filePaths) {
+  const expected = filePaths.map((item) => path.basename(path.resolve(item)));
+  for (let index = 0; index < filePaths.length; index += 1) {
+    const outcome = await waitForUpload(page, expected[index], { appearMs: 2000 });
+    if (outcome === 'ready') continue;
+    console.error(`WARNING: ${expected[index]} is not in the composer before send (${outcome}); attaching it again.`);
+    await attachFile(page, filePaths[index]);
+  }
+  const present = await composerTileNames(page);
+  const missing = expected.filter((name) => !present.includes(name));
+  const extra = present.filter((name) => !expected.includes(name));
+  if (missing.length || extra.length) {
+    throw new Error(`Composer attachments do not match the submission: missing ${missing.join(', ') || '(none)'}; `
+      + `unexpected ${extra.join(', ') || '(none)'}. Refusing to send.`);
+  }
+}
+
+/** After Send: the expected file names that the last user message does not carry. */
+export async function missingSentAttachments(page, filePaths, { timeoutMs = 20000 } = {}) {
+  const expected = filePaths.map((item) => path.basename(path.resolve(item)));
+  if (expected.length === 0) return [];
+  const started = Date.now();
+  let missing = expected;
+  while (Date.now() - started < timeoutMs) {
+    const names = await page.evaluate(() => {
+      const turns = document.querySelectorAll('[data-message-author-role="user"]');
+      const last = turns[turns.length - 1];
+      const turn = last ? (last.closest('article') || last.closest('[data-testid^="conversation-turn"]') || last) : null;
+      if (!turn) return [];
+      return [...turn.querySelectorAll('[role="group"][aria-label], [aria-label]')]
+        .map((element) => element.getAttribute('aria-label'))
+        .concat([...turn.querySelectorAll('div.truncate')].map((element) => element.textContent.trim()));
+    }).catch(() => []);
+    missing = expected.filter((name) => !names.includes(name));
+    if (missing.length === 0) return [];
+    await sleep(1000);
+  }
+  return missing;
 }
 
 export async function clearComposerAttachments(page) {
-  const removeButtons = page.getByRole('button', { name: 'Remove file', exact: true });
-  const count = await removeButtons.count();
-  for (let index = 0; index < count; index += 1) {
-    await removeButtons.first().click();
-    await page.waitForTimeout(200);
+  const removeButtons = page.locator('form button[aria-label^="Remove file"]');
+  for (let index = 0; index < 20 && (await removeButtons.count()) > 0; index += 1) {
+    // The tile's own click target covers its remove button, so click through the DOM.
+    await removeButtons.first().evaluate((button) => button.click());
+    await page.waitForTimeout(300);
   }
 }
