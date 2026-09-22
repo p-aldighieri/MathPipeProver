@@ -43,6 +43,8 @@
  * Overrides (env):
  *   MPP_MODEL_FAMILY        family radio to select (default "Latest").
  *   MPP_MIN_MODEL_VERSION   minimum accepted pill family version (default 6).
+ *   MPP_POWER_TIER          Power step to select, by its pill label (default "Pro");
+ *                           e.g. "Extra High" for prose work that does not need Pro.
  *
  * ## Public API
  *
@@ -79,14 +81,16 @@
 export const PILL_SELECTOR = 'button.__composer-pill[aria-haspopup="menu"]';
 const PICKER_SELECTOR = '[data-testid="composer-intelligence-picker-content"]';
 
-export const TARGET_TIER = 'Pro';
+// MPP_POWER_TIER picks a lower Power step by its label (e.g. "Extra High") for
+// work that does not need Pro, such as revising prose.
+export const TARGET_TIER = (process.env.MPP_POWER_TIER || 'Pro').trim();
 const FAMILY_RADIO_LABEL = process.env.MPP_MODEL_FAMILY || 'Latest';
 const MIN_MODEL_VERSION = Number(process.env.MPP_MIN_MODEL_VERSION || '6');
 
 // Strings emitted into the session-log JSON (`base_model`, `effort_mode`).
 // Informational for downstream consumers.
 export const BASE_MODEL_LABEL = 'GPT-6';
-export const EFFORT_LABEL = 'GPT-6 Pro';
+export const EFFORT_LABEL = `GPT-6 ${TARGET_TIER}`;
 // Heartbeat/log effort_mode value when the wrapper is told `--deep-research`.
 export const EFFORT_LABEL_DR = 'Deep Research';
 
@@ -104,12 +108,24 @@ export function parsePill(text) {
   return { family: null, tier: t };
 }
 
-/** Gate: Pro tier on a model family at or above MIN_MODEL_VERSION. */
+/**
+ * Gate: the target tier on a model family at or above MIN_MODEL_VERSION.
+ * Only the Pro step shows the family on the pill ("6 Pro"); lower steps read
+ * bare ("Extra High"). A bare pill passes here for a lower tier, and
+ * isTargetState / ensureExtendedPro confirm the family from the picker radio.
+ */
 export function isTargetPill(text) {
   const { family, tier } = parsePill(text);
   if (tier !== TARGET_TIER) return false;
+  if (family == null) return TARGET_TIER !== 'Pro';
   const version = Number.parseFloat(family);
   return Number.isFinite(version) && version >= MIN_MODEL_VERSION;
+}
+
+/** Full gate on a readPickerState result: the pill, plus the family radio when the pill is bare. */
+export function isTargetState({ pill, familyRadio }) {
+  if (!isTargetPill(pill)) return false;
+  return parsePill(pill).family != null || familyRadio === FAMILY_RADIO_LABEL;
 }
 
 /**
@@ -242,6 +258,30 @@ async function maxOutPower(page) {
   if (!(powerNow != null && powerMax != null && powerNow >= powerMax)) {
     throw new Error(`Power slider stuck at ${powerNow}/${powerMax} after ArrowRight presses.`);
   }
+}
+
+/**
+ * Set Power to TARGET_TIER. Pro is the top step; any other tier is reached by
+ * stepping down from the top. While the picker is open the pill reads
+ * "Thinking effort", so the step is read from the "Select model" header,
+ * which shows its label: "6 Pro", "Extra High", "High", "Medium", "Instant"
+ * (steps 4 to 0, verified live 2026-09-22).
+ */
+async function setPower(page) {
+  await maxOutPower(page);
+  if (TARGET_TIER === 'Pro') return;
+  const power = page.locator('[role="menuitem"][aria-label="Power"]').first();
+  await power.focus();
+  const stepLabel = async () => page.evaluate(() =>
+    (document.querySelector('[role="menuitem"][aria-label="Select model"]')?.innerText || '')
+      .replace(/\s+/g, ' ').trim());
+  for (let i = 0; i < 5; i++) {
+    if (parsePill(await stepLabel()).tier === TARGET_TIER) return;
+    await page.keyboard.press('ArrowLeft');
+    await sleep(400);
+  }
+  await maxOutPower(page);
+  throw new Error(`No Power step is labelled "${TARGET_TIER}" (the last label read was "${await stepLabel()}").`);
 }
 
 /**
@@ -455,15 +495,16 @@ export async function ensureExtendedPro(page) {
   }
 
   let pillText = await readPill(page);
-  if (isTargetPill(pillText)) return;
+  if (isTargetPill(pillText)
+    && (parsePill(pillText).family != null || isTargetState(await readPickerState(page)))) return;
 
   try {
     await openMenu(page);
     await selectFamily(page);
-    await maxOutPower(page);
+    await setPower(page);
   } catch (e) {
     await closeMenu(page).catch(() => {});
-    throw new Error(`Failed to set the Pro target (was "${pillText}"): ${e.message}`);
+    throw new Error(`Failed to set the ${TARGET_TIER} target (was "${pillText}"): ${e.message}`);
   }
   await closeMenu(page);
 
@@ -471,10 +512,10 @@ export async function ensureExtendedPro(page) {
   pillText = await readPill(page);
   if (!isTargetPill(pillText)) {
     throw new Error(
-      `Composer pill is "${pillText}" after fix attempt, not the Pro target ` +
+      `Composer pill is "${pillText}" after fix attempt, not the ${EFFORT_LABEL} target ` +
       `(tier "${TARGET_TIER}" on model family >= ${MIN_MODEL_VERSION}). ` +
       `Refusing to proceed (would silently use a weaker model). ` +
-      `Set "${FAMILY_RADIO_LABEL}" + Power "Pro" manually in the composer and retry.`
+      `Set "${FAMILY_RADIO_LABEL}" + Power "${TARGET_TIER}" manually in the composer and retry.`
     );
   }
 }
@@ -502,6 +543,6 @@ export async function assertModeBeforeSend(page, { deepResearch = false } = {}) 
   }
   const pill = await readPill(page);
   if (!isTargetPill(pill)) {
-    throw new Error(`Composer pill reads "${pill}" right before send, not the Pro target; refusing to submit.`);
+    throw new Error(`Composer pill reads "${pill}" right before send, not the ${EFFORT_LABEL} target; refusing to submit.`);
   }
 }

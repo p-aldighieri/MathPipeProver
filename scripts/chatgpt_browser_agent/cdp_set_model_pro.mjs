@@ -16,11 +16,13 @@
  *                    exit 1 otherwise. No edits.
  *   --extended       Back-compat no-op (kept so old callers do not break).
  *
- * Exit codes: 0 — Pro target confirmed; 1 — error or wrong selection.
+ * MPP_POWER_TIER (e.g. "Extra High") selects a lower Power step; see lib/model_pill.mjs.
+ *
+ * Exit codes: 0 — target confirmed; 1 — error or wrong selection.
  */
 
 import { attachCDP } from './lib/browser.mjs';
-import { readPill, readPickerState, isTargetPill, ensureExtendedPro } from './lib/model_pill.mjs';
+import { readPill, readPickerState, isTargetPill, isTargetState, ensureExtendedPro, EFFORT_LABEL } from './lib/model_pill.mjs';
 
 const args = process.argv.slice(2);
 let port = 9222;
@@ -49,19 +51,19 @@ try {
   const initial = await readPickerState(page);
   console.log('Current picker:', JSON.stringify(initial));
 
-  if (isTargetPill(initial.pill)) {
-    console.log(`MODEL: Pro target (already active; pill "${initial.pill}")`);
+  if (isTargetState(initial)) {
+    console.log(`MODEL: ${EFFORT_LABEL} target (already active; pill "${initial.pill}")`);
     await close();
     process.exit(0);
   }
 
   if (checkOnly) {
-    console.log(`MODEL: NOT the Pro target (current pill: "${initial.pill}")`);
+    console.log(`MODEL: NOT the ${EFFORT_LABEL} target (current pill: "${initial.pill}")`);
     await close();
     process.exit(1);
   }
 
-  console.log(`Setting the Pro target (current pill: "${initial.pill}")`);
+  console.log(`Setting the ${EFFORT_LABEL} target (current pill: "${initial.pill}")`);
   try {
     await ensureExtendedPro(page);
   } catch (e) {
@@ -73,11 +75,11 @@ try {
   const finalPill = await readPill(page);
   console.log('Final pill:', finalPill);
   if (isTargetPill(finalPill)) {
-    console.log('MODEL: Pro target (confirmed)');
+    console.log(`MODEL: ${EFFORT_LABEL} target (confirmed)`);
     await close();
     process.exit(0);
   }
-  console.error(`ERROR: pill is "${finalPill}" after fix, not the Pro target.`);
+  console.error(`ERROR: pill is "${finalPill}" after fix, not the ${EFFORT_LABEL} target.`);
   await close();
   process.exit(1);
 } catch (e) {
