@@ -26,6 +26,8 @@
  *   4  (--deep-research) research finished but the chat shows only a short
  *      message; the report sits in the research widget/canvas — harvest with
  *      harvest_deep_research.mjs --widget-copy
+ *   5  the turn finished with an answer shorter than --min-stable-length (often a
+ *      model asking for an input that did not upload); the answer is written to --out
  *
  * Output is deliberately quiet — one line per state change plus a final
  * DONE/TIMEOUT/CHAT_ERROR line — so a background job's captured stdout
@@ -228,6 +230,16 @@ try {
         fs.writeFileSync(outPath, `${lastText}\n`, 'utf-8');
         console.log(`DONE after ${elapsed()}: wrote ${lastText.length} chars to ${outPath}`);
         await finish(0);
+      }
+      // A finished turn (copy button shown, text settled) that is shorter than
+      // expected will not grow. On 2026-09-21 an editor chat whose request file
+      // failed to upload answered in 254 characters asking for it, and the
+      // watcher waited 75 minutes for a long answer. Report it at once.
+      if (settled && ready && !deepResearch && lastText.length < minStableLength) {
+        fs.writeFileSync(outPath, `${lastText}\n`, 'utf-8');
+        console.log(`SHORT_ANSWER after ${elapsed()}: the turn finished with ${lastText.length} chars ` +
+          `(${JSON.stringify(lastText.slice(0, 200))}). Check whether an input was missing; wrote it to ${outPath}`);
+        await finish(5);
       }
       if (settled && deepResearch) {
         console.log(`DR_REPORT_IN_CANVAS after ${elapsed()}: research finished but the chat shows only ` +
