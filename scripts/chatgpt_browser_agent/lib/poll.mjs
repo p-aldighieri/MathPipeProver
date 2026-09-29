@@ -264,6 +264,15 @@ export async function assistantMarkdown(page) {
     const isDisplayMath = (el) => el.style.display === 'block' || !!el.querySelector('.katex-display');
     const SKIP = new Set(['BUTTON', 'SVG', 'svg', 'STYLE', 'SCRIPT', 'NOSCRIPT', 'TEMPLATE']);
     const isSrOnly = (el) => /\bsr-only\b/.test((el.className && el.className.toString) ? el.className.toString() : '');
+    // 2026-09-28 UI: code blocks are div[data-markdown-copy="code-block"] (no <pre>): a
+    // header row marked data-markdown-copy="exclude" carrying the language label, then <code>.
+    const isExcluded = (el) => el.getAttribute('data-markdown-copy') === 'exclude';
+    const codeFence = (el) => {
+      const code = el.querySelector('code');
+      const label = ((el.querySelector('[data-markdown-copy="exclude"] .truncate') || {}).textContent || '').trim();
+      const body = (code ? code.textContent : el.textContent).replace(/\n$/, '');
+      return '```' + (/^[\w+.-]+$/.test(label) ? label : '') + '\n' + body + '\n```';
+    };
 
     const inline = (node) => {
       let out = '';
@@ -271,7 +280,8 @@ export async function assistantMarkdown(page) {
         if (child.nodeType === Node.TEXT_NODE) { out += child.textContent; continue; }
         if (child.nodeType !== Node.ELEMENT_NODE) continue;
         const el = child;
-        if (SKIP.has(el.tagName) || isSrOnly(el)) continue;
+        if (SKIP.has(el.tagName) || isSrOnly(el) || isExcluded(el)) continue;
+        if (el.getAttribute('data-markdown-copy') === 'code-block') { out += `\n${codeFence(el)}\n`; continue; }
         if (el.hasAttribute('data-math-source')) {
           const tex = el.getAttribute('data-math-source').trim();
           out += isDisplayMath(el) ? `\n$$\n${tex}\n$$\n` : `$${tex}$`;
@@ -307,7 +317,8 @@ export async function assistantMarkdown(page) {
         }
         if (child.nodeType !== Node.ELEMENT_NODE) continue;
         const el = child;
-        if (SKIP.has(el.tagName) || isSrOnly(el)) continue;
+        if (SKIP.has(el.tagName) || isSrOnly(el) || isExcluded(el)) continue;
+        if (el.getAttribute('data-markdown-copy') === 'code-block') { parts.push(codeFence(el)); continue; }
         if (el.hasAttribute('data-math-source')) {
           const tex = el.getAttribute('data-math-source').trim();
           parts.push(isDisplayMath(el) ? `$$\n${tex}\n$$` : `$${tex}$`);
@@ -357,7 +368,7 @@ export async function assistantMarkdown(page) {
         if (tag === 'LI') { parts.push(block(el, depth)); continue; }
         // Generic container (div/span/section): recurse if it holds blocks,
         // otherwise treat as inline text.
-        const hasBlocks = el.querySelector('p,h1,h2,h3,h4,h5,h6,ul,ol,pre,blockquote,table,hr,.katex-display');
+        const hasBlocks = el.querySelector('p,h1,h2,h3,h4,h5,h6,ul,ol,pre,blockquote,table,hr,.katex-display,[data-markdown-copy="code-block"]');
         const s = hasBlocks ? block(el, depth) : inline(el).trim();
         if (s) parts.push(s);
       }
