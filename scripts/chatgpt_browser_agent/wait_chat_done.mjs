@@ -143,6 +143,7 @@ try {
   let stableCycles = 0;
   let errorCycles = 0;
   let sawGenerating = false;
+  let cardReloaded = false;
   let idleCycles = 0;
   let driftCycles = 0;
   let lastPhase = '';
@@ -251,6 +252,19 @@ try {
       // expected will not grow. On 2026-09-21 an editor chat whose request file
       // failed to upload answered in 254 characters asking for it, and the
       // watcher waited 75 minutes for a long answer. Report it at once.
+      // 2026-09-29: while a chat is open live, a finished fenced ```latex block can
+      // render as a collapsed "LaTeX document · Edit, preview, and download PDF"
+      // card; after a reload the same answer renders as a normal code block.
+      // Reload once before calling such an answer short.
+      if (settled && ready && !deepResearch && lastText.length < minStableLength && !cardReloaded
+          && /document\s*·\s*Edit, preview/i.test(lastText)) {
+        cardReloaded = true;
+        console.log(`[${elapsed()}] answer shows as a document card; reloading once to read its source`);
+        await goToChat();
+        lastText = '';
+        stableCycles = 0;
+        continue;
+      }
       if (settled && ready && !deepResearch && lastText.length < minStableLength) {
         fs.writeFileSync(outPath, `${lastText}\n`, 'utf-8');
         console.log(`SHORT_ANSWER after ${elapsed()}: the turn finished with ${lastText.length} chars ` +
