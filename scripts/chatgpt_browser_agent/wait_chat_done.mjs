@@ -22,7 +22,8 @@
  *   0  answer written to --out
  *   1  transport/auth/URL-drift error (nothing written)
  *   2  timeout (whatever is visible is written to --out, marked partial)
- *   3  the chat itself failed: error banner, stopped response, or rate limit
+ *   3  the chat itself failed: error banner, stopped response, rate limit, or a
+ *      turn that stopped generating without any answer (dropped)
  *   4  (--deep-research) research finished but the chat shows only a short
  *      message; the report sits in the research widget/canvas — harvest with
  *      harvest_deep_research.mjs --widget-copy
@@ -81,6 +82,11 @@ const RENAVIGATE_EVERY = 12;
 // ±15% jitter so concurrent watchers never reload in lockstep.
 const jittered = (ms) => Math.round(ms * (0.85 + 0.3 * Math.random()));
 const ERROR_CONFIRMATIONS = 2; // consecutive polls showing an error banner
+// On 2026-09-29 a Pro chat stopped a few minutes in with no answer, no stop
+// button and no error banner: the user turn stood alone. After generation was
+// seen, this many consecutive polls with neither generation nor an answer mean
+// the turn was dropped (exit 3) rather than still pending.
+const DROPPED_CONFIRMATIONS = 3;
 
 let close = async () => {};
 let context = null;
@@ -136,6 +142,8 @@ try {
   let lastText = '';
   let stableCycles = 0;
   let errorCycles = 0;
+  let sawGenerating = false;
+  let idleCycles = 0;
   let driftCycles = 0;
   let lastPhase = '';
 
@@ -191,6 +199,14 @@ try {
           : phase === 'error' ? ` (${state.errorText})` : '';
       console.log(`[${elapsed()}] ${phase}${detail}`);
       lastPhase = phase;
+    }
+
+    if (phase === 'generating') sawGenerating = true;
+    idleCycles = (phase === 'waiting' && sawGenerating && !deepResearch) ? idleCycles + 1 : 0;
+    if (idleCycles >= DROPPED_CONFIRMATIONS) {
+      console.log(`CHAT_ERROR after ${elapsed()}: generation stopped without an answer or an error banner ` +
+        `(${DROPPED_CONFIRMATIONS} polls idle after generating). Resend the request.`);
+      await finish(3);
     }
 
     if (phase === 'error') {
