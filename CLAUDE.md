@@ -211,12 +211,12 @@ open -na "Google Chrome" --args --remote-debugging-port=PORT \
 
 ## Model Configuration — CRITICAL
 
-The browser scripts enforce the current **Pro target: GPT-6 Pro** (UI verified live 2026-09-21):
+The browser scripts enforce the current **Pro target: GPT-6 Pro** (UI verified live 2026-09-21; pill, attachments, Send/Stop buttons and chat markup re-checked 2026-09-28):
 
 1. **Model family:** the `Latest` radio (currently GPT-6). The radios (`Latest`, `GPT-5.6 Sol`, `GPT-5.5`) sit in the picker's advanced view, reached through the `Select model` header row.
 2. **Power:** the top step of the 5-step `Power` slider, labelled `Pro` ("Pro, 5 of 5").
 
-The composer pill then reads **"6 Pro"** (a family token plus the power level; `5.6 Pro`, `6 Extra High`, a bare `Extra High`, etc. are all wrong). The gate in `lib/model_pill.mjs` accepts a `Pro` tier on a family version ≥ 6, so a future `6.1 Pro` or `7 Pro` passes while a silent fall-back to 5.x is refused; override with `MPP_MODEL_FAMILY` (radio label) and `MPP_MIN_MODEL_VERSION`. Work that does not need Pro — revising prose, the plain-reader gate — can run one step lower with `MPP_POWER_TIER="Extra High"` (steps, top to bottom: Pro, Extra High, High, Medium, Instant); below Pro the pill shows only the step label, so the gate confirms the family from the checked `Latest` radio. Every submit path re-checks the pill right before sending. Verify with `node cdp_set_model_pro.mjs --port PORT --check-only`.
+The picker's "Select model" header then reads **"6 Pro"** (a family token plus the power level; `5.6 Pro`, `6 Extra High`, a bare `Extra High`, etc. are all wrong). Since 2026-09-28 the composer pill itself (`button[aria-label="Select ChatGPT model"]`) shows only the power level, "Pro", so the gate in `lib/model_pill.mjs` reads the pill's tier and takes the family from the header (or, failing that, the checked radio). It accepts a `Pro` tier on a family version ≥ 6, so a future `6.1 Pro` or `7 Pro` passes while a silent fall-back to 5.x is refused; override with `MPP_MODEL_FAMILY` (radio label) and `MPP_MIN_MODEL_VERSION`. Work that does not need Pro — revising prose, the plain-reader gate — can run one step lower with `MPP_POWER_TIER="Extra High"` (steps, top to bottom: Pro, Extra High, High, Medium, Instant). Every submit path re-checks the model right before sending. Verify with `node cdp_set_model_pro.mjs --port PORT --check-only`. After a ChatGPT UI change, run the submit once with `--dry-run` (every step up to Send, then the draft is cleared) before sending real work.
 
 **Terminology note:** "Extended Pro" (to 2026-06) and "Sol Pro" (2026-07 to 2026-09) are earlier names of this target. Docs, prompt templates, function names (`ensureExtendedPro`), and slash commands (`/set-model-extended`) keep the legacy name — wherever you see "Extended Pro", read "the Pro target" (GPT-6 Pro today).
 

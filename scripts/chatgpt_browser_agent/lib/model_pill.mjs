@@ -17,14 +17,21 @@
  *            pill read just "Pro". Pipeline target was called "Sol Pro"
  *            (legacy name "Extended Pro" — function names keep that name).
  *
- * ## Current UI (verified live 2026-09-21, GPT-6 era)
+ * ## Current UI (verified live 2026-09-21, GPT-6 era; pill re-checked 2026-09-28)
  *
- * The composer pill (`button.__composer-pill[aria-haspopup="menu"]`, tooltip
- * "Thinking effort", shortcut Ctrl+Shift+M) renders two spans: the model
- * family token and the power level, e.g. "6" + "Pro" (innerText "6\nPro";
- * textContent glues them to "6Pro", so always read innerText).
+ * 2026-09-28: the pill is `button[aria-label="Select ChatGPT model"]`
+ * (`data-codex-intelligence-trigger="true"`, no `__composer-pill` class) and
+ * shows only the power level ("Pro"), not the family. The family is read
+ * from the picker's "Select model" header, which still reads "6 Pro". The
+ * picker content lost its data-testid; it is the `[role="menu"]` holding the
+ * Power slider. Everything inside the picker below is unchanged.
  *
- * Clicking the pill opens `[data-testid="composer-intelligence-picker-content"]`:
+ * Until 2026-09-27 the composer pill (`button.__composer-pill[aria-haspopup="menu"]`,
+ * tooltip "Thinking effort", shortcut Ctrl+Shift+M) rendered two spans: the
+ * model family token and the power level, e.g. "6" + "Pro" (innerText
+ * "6\nPro"; textContent glues them to "6Pro", so always read innerText).
+ *
+ * Clicking the pill opens the picker menu:
  *
  *   - `[role="menuitem"][aria-label="Select model"]` — header, reads "6 Pro".
  *   - `[role="menuitem"][aria-label="Power"]` — a 5-step slider (Radix;
@@ -35,10 +42,12 @@
  *   - `[role="menuitemradio"]` family radios: "Latest" (= GPT-6 today),
  *     "GPT-5.6 Sol", "GPT-5.5" ("Leaving on October 14").
  *
- * Pipeline target: family radio "Latest" + Power at max ⇒ pill "6 Pro".
- * The pill is the authoritative gate: tier must read "Pro" and the family
- * token must be a model version ≥ MPP_MIN_MODEL_VERSION (default 6), so a
- * future "6.1"/"7" passes while a silent fallback to 5.x is refused.
+ * Pipeline target: family radio "Latest" + Power at max ⇒ header "6 Pro".
+ * The gate (isTargetState): the pill's tier must read "Pro", and the family
+ * — from the pill when it shows one, else from the "Select model" header,
+ * else from the checked radio — must be a model version ≥
+ * MPP_MIN_MODEL_VERSION (default 6), so a future "6.1"/"7" passes while a
+ * silent fallback to 5.x is refused.
  *
  * Overrides (env):
  *   MPP_MODEL_FAMILY        family radio to select (default "Latest").
@@ -78,8 +87,13 @@
  *       session-log JSON's `base_model` / `effort_mode` fields.
  */
 
-export const PILL_SELECTOR = 'button.__composer-pill[aria-haspopup="menu"]';
-const PICKER_SELECTOR = '[data-testid="composer-intelligence-picker-content"]';
+export const PILL_SELECTOR = [
+  'button[aria-label="Select ChatGPT model"][aria-haspopup="menu"]',
+  'button[data-codex-intelligence-trigger="true"][aria-haspopup="menu"]',
+  'button.__composer-pill[aria-haspopup="menu"]',
+].join(', ');
+const PICKER_SELECTOR = '[data-testid="composer-intelligence-picker-content"], [role="menu"]:has([role="menuitem"][aria-label="Power"])';
+const HEADER_SELECTOR = '[role="menuitem"][aria-label="Select model"]';
 
 // MPP_POWER_TIER picks a lower Power step by its label (e.g. "Extra High") for
 // work that does not need Pro, such as revising prose.
@@ -108,24 +122,33 @@ export function parsePill(text) {
   return { family: null, tier: t };
 }
 
-/**
- * Gate: the target tier on a model family at or above MIN_MODEL_VERSION.
- * Only the Pro step shows the family on the pill ("6 Pro"); lower steps read
- * bare ("Extra High"). A bare pill passes here for a lower tier, and
- * isTargetState / ensureExtendedPro confirm the family from the picker radio.
- */
-export function isTargetPill(text) {
-  const { family, tier } = parsePill(text);
-  if (tier !== TARGET_TIER) return false;
-  if (family == null) return TARGET_TIER !== 'Pro';
+function versionOk(family) {
   const version = Number.parseFloat(family);
   return Number.isFinite(version) && version >= MIN_MODEL_VERSION;
 }
 
-/** Full gate on a readPickerState result: the pill, plus the family radio when the pill is bare. */
-export function isTargetState({ pill, familyRadio }) {
+/**
+ * Pill-level check: the target tier, and a family ≥ MIN_MODEL_VERSION when
+ * the pill shows one. Since 2026-09-28 the pill is bare ("Pro"), so this
+ * alone does not confirm the family; isTargetState does.
+ */
+export function isTargetPill(text) {
+  const { family, tier } = parsePill(text);
+  if (tier !== TARGET_TIER) return false;
+  return family == null || versionOk(family);
+}
+
+/**
+ * Full gate on a readPickerState result. The family comes from the pill if
+ * it shows one, else from the "Select model" header ("6 Pro"; lower steps
+ * show a bare label there too), else from the checked family radio.
+ */
+export function isTargetState({ pill, header, familyRadio }) {
   if (!isTargetPill(pill)) return false;
-  return parsePill(pill).family != null || familyRadio === FAMILY_RADIO_LABEL;
+  if (parsePill(pill).family != null) return true;
+  const h = parsePill(header);
+  if (h.family != null) return h.tier === TARGET_TIER && versionOk(h.family);
+  return familyRadio === FAMILY_RADIO_LABEL;
 }
 
 /**
@@ -166,14 +189,16 @@ async function closeMenu(page) {
 async function openMenu(page) {
   await closeMenu(page);
   await page.locator(PILL_SELECTOR).first().click();
-  await page.locator(`${PICKER_SELECTOR}, [role="menuitemradio"]`).first()
+  await page.locator(`${PICKER_SELECTOR}, ${HEADER_SELECTOR}, [role="menuitemradio"]`).first()
     .waitFor({ state: 'visible', timeout: 5000 });
   await sleep(300);
 }
 
 /** Snapshot of the open picker. Caller must have opened it. */
 async function snapshotOpenPicker(page) {
-  return await page.evaluate(() => {
+  return await page.evaluate((headerSel) => {
+    const header = (document.querySelector(headerSel)?.innerText || '')
+      .split('\n').map((s) => s.trim()).filter(Boolean).join(' ') || null;
     const slider = document.querySelector('[role="slider"]');
     const now = slider ? Number(slider.getAttribute('aria-valuenow')) : null;
     const max = slider ? Number(slider.getAttribute('aria-valuemax')) : null;
@@ -184,8 +209,8 @@ async function snapshotOpenPicker(page) {
       radios.push(label);
       if (r.getAttribute('aria-checked') === 'true') familyRadio = label;
     }
-    return { powerNow: now, powerMax: max, familyRadio, radios };
-  });
+    return { header, powerNow: now, powerMax: max, familyRadio, radios };
+  }, HEADER_SELECTOR);
 }
 
 /**
@@ -194,7 +219,7 @@ async function snapshotOpenPicker(page) {
  */
 export async function readPickerState(page) {
   const pill = await readPill(page);
-  let snap = { powerNow: null, powerMax: null, familyRadio: null, radios: [] };
+  let snap = { header: null, powerNow: null, powerMax: null, familyRadio: null, radios: [] };
   try {
     await openMenu(page);
     snap = await snapshotOpenPicker(page);
@@ -231,7 +256,7 @@ async function selectFamily(page) {
     document.querySelector('[data-testid="composer-model-picker-slider-advanced-view"]')
       ?.getAttribute('data-active') === 'true');
   if (!(await advancedActive())) {
-    await page.locator('[role="menuitem"][aria-label="Select model"]').first().click();
+    await page.locator(HEADER_SELECTOR).first().click();
     await sleep(700);
   }
   await radio.click({ timeout: 8000 });
@@ -272,9 +297,9 @@ async function setPower(page) {
   if (TARGET_TIER === 'Pro') return;
   const power = page.locator('[role="menuitem"][aria-label="Power"]').first();
   await power.focus();
-  const stepLabel = async () => page.evaluate(() =>
-    (document.querySelector('[role="menuitem"][aria-label="Select model"]')?.innerText || '')
-      .replace(/\s+/g, ' ').trim());
+  const stepLabel = async () => page.evaluate((sel) =>
+    (document.querySelector(sel)?.innerText || '')
+      .replace(/\s+/g, ' ').trim(), HEADER_SELECTOR);
   for (let i = 0; i < 5; i++) {
     if (parsePill(await stepLabel()).tier === TARGET_TIER) return;
     await page.keyboard.press('ArrowLeft');
@@ -508,11 +533,13 @@ export async function ensureExtendedPro(page) {
   }
   await closeMenu(page);
 
-  // Authoritative recheck via pill — this is the gate.
-  pillText = await readPill(page);
-  if (!isTargetPill(pillText)) {
+  // Authoritative recheck: pill tier plus the family from the picker — this is the gate.
+  const state = await readPickerState(page);
+  pillText = state.pill;
+  if (!isTargetState(state)) {
     throw new Error(
-      `Composer pill is "${pillText}" after fix attempt, not the ${EFFORT_LABEL} target ` +
+      `Composer pill is "${pillText}" (header "${state.header}", radio "${state.familyRadio}") ` +
+      `after fix attempt, not the ${EFFORT_LABEL} target ` +
       `(tier "${TARGET_TIER}" on model family >= ${MIN_MODEL_VERSION}). ` +
       `Refusing to proceed (would silently use a weaker model). ` +
       `Set "${FAMILY_RADIO_LABEL}" + Power "${TARGET_TIER}" manually in the composer and retry.`
@@ -544,5 +571,13 @@ export async function assertModeBeforeSend(page, { deepResearch = false } = {}) 
   const pill = await readPill(page);
   if (!isTargetPill(pill)) {
     throw new Error(`Composer pill reads "${pill}" right before send, not the ${EFFORT_LABEL} target; refusing to submit.`);
+  }
+  // A bare pill ("Pro") does not show the family: confirm it from the picker (read-only).
+  if (parsePill(pill).family == null) {
+    const state = await readPickerState(page);
+    if (!isTargetState(state)) {
+      throw new Error(`Model picker reads header "${state.header}", radio "${state.familyRadio}" right before send, ` +
+        `not the ${EFFORT_LABEL} target; refusing to submit.`);
+    }
   }
 }

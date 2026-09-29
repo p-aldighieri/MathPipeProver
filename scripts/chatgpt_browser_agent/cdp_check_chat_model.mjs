@@ -17,7 +17,7 @@ let page = context.pages().find(p => p.url().includes('chatgpt.com')) || context
 await page.bringToFront();
 await page.goto(chatUrl, { waitUntil: 'domcontentloaded' });
 try {
-  await page.waitForSelector('[data-message-author-role="assistant"]', { timeout: 15000 });
+  await page.waitForSelector('[data-message-author-role="assistant"], [data-chatgpt-search-unit-key$=":assistant"]', { timeout: 15000 });
 } catch {}
 await page.waitForTimeout(2000);
 const state = await page.evaluate((pillSelector) => {
@@ -34,7 +34,7 @@ const state = await page.evaluate((pillSelector) => {
       out.modelHints.push(t.slice(0, 200));
     }
   }
-  out.assistantCount = document.querySelectorAll('[data-message-author-role="assistant"]').length;
+  out.assistantCount = document.querySelectorAll('[data-message-author-role="assistant"], [data-chatgpt-search-unit-key$=":assistant"]').length;
   const pillBtn = document.querySelector(pillSelector);
   out.composerPill = pillBtn ? (pillBtn.innerText || '').split('\n').map((s) => s.trim()).filter(Boolean).join(' ') : null;
   return out;

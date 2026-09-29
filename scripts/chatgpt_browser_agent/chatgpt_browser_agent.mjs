@@ -72,6 +72,9 @@ Options:
                                attaching it; only --attach-file files are uploaded.
   --return-after-submit        Submit and write chat URL/log, then return without
                                waiting for the assistant response.
+  --dry-run                    Run every submit step up to Send (mode, attachments,
+                               fill, final checks), then clear the draft and exit
+                               without sending. Use it after a ChatGPT UI change.
   --deep-research              Submit via ChatGPT Deep Research mode instead of
                                Extended Pro. Used by the literature role. DR
                                jobs run 5-30 min (Pro: 8-20+ min).
@@ -114,6 +117,7 @@ function parseArgs(argv) {
     clearDraft: "safe",
     returnAfterSubmit: false,
     inlineRequest: false,
+    dryRun: false,
     deepResearch: false,
   };
 
@@ -172,6 +176,8 @@ function parseArgs(argv) {
       args.inlineRequest = true;
     } else if (token === "--return-after-submit") {
       args.returnAfterSubmit = true;
+    } else if (token === "--dry-run") {
+      args.dryRun = true;
     } else if (token === "--deep-research") {
       args.deepResearch = true;
     } else if (token === "--keep-tab") {
@@ -251,7 +257,7 @@ async function verifySources(page, expectedPresent, expectedAbsent, waitForLogin
 // clickSourceActionsByName + removeSource (with confirmation dialog handling)
 // live in lib/sources.mjs.
 
-async function submitPrompt(page, requestText, { deepResearch = false, attachments = [] } = {}) {
+async function submitPrompt(page, requestText, { deepResearch = false, attachments = [], dryRun = false } = {}) {
   // Wrapper-specific orchestration: ensure Chats tab is active (sources flow
   // may have left us on the Sources tab), submit via lib primitives, then
   // wait for the conversation route to appear. DR prompts are appended so
@@ -261,6 +267,7 @@ async function submitPrompt(page, requestText, { deepResearch = false, attachmen
   const composer = await fillComposer(page, requestText, { verify: true, append: deepResearch });
   await assertModeBeforeSend(page, { deepResearch });
   await assertAttachmentsReady(page, attachments);
+  if (dryRun) return null;
 
   const currentUrl = page.url();
   await clickSend(page, composer);
@@ -461,7 +468,7 @@ async function runSubmit(page, args) {
 
   // Pacing: bursts of submissions trigger ChatGPT's "requests too quickly".
   const pacingKey = args.cdpUrl || args.profileDir;
-  await respectSubmitGap(pacingKey);
+  if (!args.dryRun) await respectSubmitGap(pacingKey);
   await openProject(page, args.projectUrl, args.waitForLoginSeconds);
   const draftCleanup = await prepareComposerForSubmit(page, args);
   if (args.deepResearch) {
@@ -473,7 +480,20 @@ async function runSubmit(page, args) {
   for (const attachmentPath of attachments) {
     await attachFileToComposer(page, attachmentPath);
   }
-  const chatUrl = await submitPrompt(page, submissionPrompt, { deepResearch: args.deepResearch, attachments });
+  const chatUrl = await submitPrompt(page, submissionPrompt, {
+    deepResearch: args.deepResearch, attachments, dryRun: args.dryRun,
+  });
+  if (args.dryRun) {
+    const filled = await composerTextLength(page);
+    await clearComposerAttachments(page);
+    await clearComposerText(page);
+    console.log(JSON.stringify({
+      command: "submit", status: "dry_run_not_sent", mode: effortLabel,
+      attachments: attachments.map((item) => path.basename(item)),
+      composer_chars_before_clear: filled, prompt_chars: submissionPrompt.length,
+    }));
+    return;
+  }
   recordSubmit(pacingKey);
   await writeTextFileIfSet(args.chatUrlFile, chatUrl);
   // The definitive check: what the sent message carries. Exit 6 tells the caller

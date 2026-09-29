@@ -191,10 +191,13 @@ export async function fillComposer(page, text, opts = {}) {
  * through (rare; usually means the composer DOM has changed shape).
  */
 export async function clickSend(page, composer) {
-  const roleBtn = page.getByRole('button', { name: 'Send prompt', exact: true }).first();
-  if ((await roleBtn.count()) > 0) {
-    await roleBtn.click();
-    return true;
+  // "Send prompt" until 2026-09; "Send" (a type=submit button in the composer form) since 2026-09-28.
+  for (const name of ['Send prompt', 'Send']) {
+    const roleBtn = page.getByRole('button', { name, exact: true }).first();
+    if ((await roleBtn.count()) > 0) {
+      await roleBtn.click();
+      return true;
+    }
   }
   const testidBtn = page.locator('[data-testid="send-button"]').first();
   if ((await testidBtn.count()) > 0) {
@@ -225,6 +228,9 @@ export async function clickSend(page, composer) {
 export async function isGenerating(page) {
   return await page.evaluate((patterns) => {
     if (document.querySelector('[data-testid="stop-button"]')) return true;
+    // 2026-09-28 UI: the composer's stop button is labelled just "Stop" during
+    // the whole Pro thinking phase. Exact match only: "stop" alone is too common.
+    if (document.querySelector('form button[aria-label="Stop"]')) return true;
     return [...document.querySelectorAll('button')].some((button) => {
       const label = `${button.getAttribute('aria-label') || ''} ${(button.innerText || '').trim()}`.toLowerCase();
       return patterns.some((p) => label.includes(p));

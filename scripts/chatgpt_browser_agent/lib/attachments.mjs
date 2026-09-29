@@ -44,10 +44,18 @@
  * showed an "Unknown error occurred" toast and removed the tile a few seconds later,
  * and a plain-reader gate went out without the paper it was to be read against.
  * attachFile therefore waits until the upload has finished and the tile has stayed,
- * and retries a file whose tile vanished. Tiles are `form [role="group"]` elements
- * labelled with the file name (verified 2026-09-22); their remove buttons read
- * "Remove file N: <name>" and sit under the tile's own click target, so they are
- * clicked through the DOM.
+ * and retries a file whose tile vanished. Tile markup (both handled below):
+ *
+ *   - 2026-09-28: a `span.group/composer-attachment` holding
+ *     `button.composer-attachment-surface[aria-label="<name>"]` and a remove
+ *     button labelled "Remove <name>". The tile appears only once the upload has
+ *     finished (about 2 s for a 30 KB file, 4 s for a 600 KB PDF), with no
+ *     progress ring, so a present tile counts as ready.
+ *   - 2026-09-22: `form [role="group"][aria-label="<name>"]`, a progress ring
+ *     while uploading, and a remove button "Remove file N: <name>".
+ *
+ * Remove buttons sit under the tile's own click target, so they are clicked
+ * through the DOM.
  *
  * ## Four files per message
  *
@@ -77,24 +85,38 @@ export function assertAttachmentBudget(filePaths) {
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-const tileSelector = (baseName) => `form [role="group"][aria-label=${JSON.stringify(baseName)}]`;
+
+// Remove buttons of composer attachment tiles, in either markup (see the header).
+const REMOVE_BUTTON_SELECTOR = [
+  'form button[aria-label^="Remove file"]',
+  'form [class*="group/composer-attachment"] button[aria-label^="Remove "]',
+].join(', ');
 
 /** The composer tile of one file: 'absent', 'uploading' (progress ring shown) or 'ready'. */
 async function tileState(page, baseName) {
-  return page.evaluate((selector) => {
-    const tile = document.querySelector(selector);
+  return page.evaluate((name) => {
+    const q = JSON.stringify(name);
+    const surface = document.querySelector(`form button.composer-attachment-surface[aria-label=${q}]`);
+    const tile = surface
+      ? (surface.closest('[class*="group/composer-attachment"]') || surface.parentElement)
+      : document.querySelector(`form [role="group"][aria-label=${q}]`);
     if (!tile) return 'absent';
-    const ring = [...tile.querySelectorAll('svg circle[stroke-dasharray]')]
-      .some((circle) => circle.getClientRects().length > 0);
+    const ring = [...tile.querySelectorAll('svg circle[stroke-dasharray], [role="progressbar"], [aria-busy="true"]')]
+      .some((el) => el.getClientRects().length > 0);
     return ring ? 'uploading' : 'ready';
-  }, tileSelector(baseName));
+  }, baseName);
 }
 
 /** Names on the composer's attachment tiles. */
 async function composerTileNames(page) {
-  return page.evaluate(() => [...document.querySelectorAll('form [role="group"][aria-label]')]
-    .filter((tile) => tile.querySelector('button[aria-label^="Remove file"]'))
-    .map((tile) => tile.getAttribute('aria-label')));
+  return page.evaluate(() => {
+    const current = [...document.querySelectorAll('form button.composer-attachment-surface[aria-label]')]
+      .map((surface) => surface.getAttribute('aria-label'));
+    const legacy = [...document.querySelectorAll('form [role="group"][aria-label]')]
+      .filter((tile) => tile.querySelector('button[aria-label^="Remove file"]'))
+      .map((tile) => tile.getAttribute('aria-label'));
+    return [...new Set([...current, ...legacy])];
+  });
 }
 
 /**
@@ -209,6 +231,14 @@ export async function missingSentAttachments(page, filePaths, { timeoutMs = 2000
   let missing = expected;
   while (Date.now() - started < timeoutMs) {
     const names = await page.evaluate(() => {
+      // 2026-09-28 UI: the last user unit; each sent file is a button labelled with its name.
+      const userUnits = document.querySelectorAll('[data-chatgpt-search-unit-key$=":user"]');
+      if (userUnits.length > 0) {
+        const unit = userUnits[userUnits.length - 1];
+        return [...unit.querySelectorAll('[aria-label], [title]')]
+          .flatMap((element) => [element.getAttribute('aria-label'), element.getAttribute('title')])
+          .filter(Boolean);
+      }
       const turns = document.querySelectorAll('[data-message-author-role="user"]');
       const last = turns[turns.length - 1];
       const turn = last ? (last.closest('article') || last.closest('[data-testid^="conversation-turn"]') || last) : null;
@@ -225,7 +255,7 @@ export async function missingSentAttachments(page, filePaths, { timeoutMs = 2000
 }
 
 export async function clearComposerAttachments(page) {
-  const removeButtons = page.locator('form button[aria-label^="Remove file"]');
+  const removeButtons = page.locator(REMOVE_BUTTON_SELECTOR);
   for (let index = 0; index < 20 && (await removeButtons.count()) > 0; index += 1) {
     // The tile's own click target covers its remove button, so click through the DOM.
     await removeButtons.first().evaluate((button) => button.click());

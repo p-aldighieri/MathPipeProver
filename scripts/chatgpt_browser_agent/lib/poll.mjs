@@ -28,11 +28,21 @@
  *
  * ## Assistant text extraction strategy
  *
- * Primary selector: `[data-message-author-role="assistant"]` — ChatGPT's
- * stable data attribute, used by wait_chat_done and cdp_dump_chat.
- * Fallback: article+"ChatGPT said:" innerText filter — the wrapper's
- * older approach, kept for robustness against attribute removal. The
- * "Thought for X" reasoning-preamble filter applies in both paths.
+ * 2026-09-28 DOM (checked live): no `data-message-author-role`, no
+ * `article`/`section[data-testid^="conversation-turn-"]`. Each exchange is a
+ * `div[data-turn-key]` holding a user unit
+ * `[data-chatgpt-search-unit-key$=":user"]` (attachment buttons labelled with
+ * the file names, then `[data-user-message-bubble]`) and, once the model
+ * answers, an assistant unit `[data-chatgpt-search-unit-key$=":assistant"]`
+ * whose body is `[data-chatgpt-selection-message-id]` (an sr-only
+ * `h4[data-conversation-role="assistant"]` reads "ChatGPT said:"). Math still
+ * carries `data-math-source`. The assistant's copy button ("Copy") sits in the
+ * turn's action bar, outside the assistant unit. Every reader below tries this
+ * layout first and falls back to the older ones.
+ *
+ * Older selector: `[data-message-author-role="assistant"]`; older fallback:
+ * article+"ChatGPT said:" innerText filter. The "Thought for X"
+ * reasoning-preamble filter applies in every path.
  *
  * ## Public API
  *
@@ -59,7 +69,20 @@ import { execFileSync } from 'node:child_process';
  */
 export async function latestAssistantText(page) {
   return await page.evaluate(() => {
-    // Strategy 1 (preferred): ChatGPT's data-attribute marker. Matches
+    // Strategy 0 (2026-09-28 UI): the last assistant unit's message bodies.
+    const units = [...document.querySelectorAll('[data-chatgpt-search-unit-key$=":assistant"]')];
+    if (units.length > 0) {
+      const unit = units[units.length - 1];
+      const bodies = [...unit.querySelectorAll('[data-chatgpt-selection-message-id]')];
+      const text = (bodies.length ? bodies : [unit]).map((node) => {
+        const clone = node.cloneNode(true);
+        clone.querySelectorAll('button, .sr-only').forEach((b) => b.remove());
+        return (clone.innerText || '').trim();
+      }).join('\n\n').replace(/^ChatGPT said:\s*/i, '').replace(/^Thought for[^\n]*\n+/i, '').trim();
+      if (text) return text;
+    }
+
+    // Strategy 1: ChatGPT's older data-attribute marker. Matches
     // wait_chat_done.mjs / cdp_dump_chat.mjs conventions.
     const dataNodes = [...document.querySelectorAll('[data-message-author-role="assistant"]')];
     if (dataNodes.length > 0) {
@@ -130,9 +153,46 @@ export async function latestAssistantText(page) {
  */
 export async function chatTurnState(page) {
   return await page.evaluate(() => {
-    const stop = !!document.querySelector('[data-testid="stop-button"]') ||
+    const stop = !!document.querySelector('[data-testid="stop-button"], form button[aria-label="Stop"]') ||
       [...document.querySelectorAll('button')].some((b) =>
         /stop (answering|streaming|generating|response)/i.test(b.getAttribute('aria-label') || ''));
+    const errorPattern = /something went wrong|an error occurred|error (while )?generating|network error|message stream|you stopped this response|response (was )?stopped|too many requests|reached (the|your) (limit|usage)|usage (cap|limit)/i;
+
+    // 2026-09-28 UI: one div[data-turn-key] per exchange (user unit + assistant unit).
+    const exchanges = [...document.querySelectorAll('[data-turn-key]')];
+    if (exchanges.length > 0) {
+      const last = exchanges[exchanges.length - 1];
+      const units = [...last.querySelectorAll('[data-chatgpt-search-unit-key$=":assistant"]')];
+      const unit = units[units.length - 1] || null;
+      const lastRole = (unit || last.querySelector('[data-conversation-role="assistant"]')) ? 'assistant' : 'user';
+      const messages = unit ? [...unit.querySelectorAll('[data-chatgpt-selection-message-id]')] : [];
+      const text = messages.map((m) => {
+        const clone = m.cloneNode(true);
+        clone.querySelectorAll('button, .sr-only').forEach((b) => b.remove());
+        return (clone.innerText || '').trim();
+      }).join('\n').trim();
+      const hasCopyButton = [...last.querySelectorAll(
+        'button[aria-label="Copy"], button[aria-label="Copy response"], [data-testid="copy-turn-action-button"]')]
+        .some((b) => !b.closest('[data-chatgpt-search-unit-key$=":user"]'));
+      // The exchange's text without the user's own message, which may quote error words.
+      const clone = last.cloneNode(true);
+      clone.querySelectorAll('[data-chatgpt-search-unit-key$=":user"], [data-content-search-unit-key$=":user"], .sr-only')
+        .forEach((el) => el.remove());
+      const turnText = (clone.innerText || '').trim();
+      let errorText = '';
+      if (!stop && !text && errorPattern.test(turnText)) errorText = turnText.slice(0, 300);
+      return {
+        generating: stop,
+        lastRole,
+        messageCount: messages.length,
+        textLength: text.length,
+        hasCopyButton,
+        statusText: text ? '' : turnText.slice(0, 120),
+        errorText,
+        researchCompleted: /research completed in/i.test(turnText),
+      };
+    }
+
     const turns = [...document.querySelectorAll(
       'section[data-testid^="conversation-turn-"], article[data-testid^="conversation-turn-"]')];
     const last = turns[turns.length - 1] || null;
@@ -142,7 +202,6 @@ export async function chatTurnState(page) {
     const text = messages.map((m) => (m.innerText || '').trim()).join('\n').trim();
     const hasCopyButton = !!(last && last.querySelector('[data-testid="copy-turn-action-button"]'));
     const turnText = last ? (last.innerText || '').trim() : '';
-    const errorPattern = /something went wrong|an error occurred|error (while )?generating|network error|message stream|you stopped this response|response (was )?stopped|too many requests|reached (the|your) (limit|usage)|usage (cap|limit)/i;
     let errorText = '';
     if (lastRole === 'assistant' && !stop && !text && errorPattern.test(turnText)) {
       errorText = turnText.slice(0, 300);
@@ -175,9 +234,14 @@ export async function chatTurnState(page) {
  */
 export async function assistantMarkdown(page) {
   return await page.evaluate(() => {
+    let messages = [];
+    // 2026-09-28 UI: the last assistant unit's message bodies.
+    const units = [...document.querySelectorAll('[data-chatgpt-search-unit-key$=":assistant"]')];
+    for (let i = units.length - 1; i >= 0 && messages.length === 0; i--) {
+      messages = [...units[i].querySelectorAll('[data-chatgpt-selection-message-id]')];
+    }
     const turns = [...document.querySelectorAll(
       'section[data-testid^="conversation-turn-"], article[data-testid^="conversation-turn-"]')];
-    let messages = [];
     for (let i = turns.length - 1; i >= 0 && messages.length === 0; i--) {
       messages = [...turns[i].querySelectorAll('[data-message-author-role="assistant"]')];
     }
@@ -199,6 +263,7 @@ export async function assistantMarkdown(page) {
     };
     const isDisplayMath = (el) => el.style.display === 'block' || !!el.querySelector('.katex-display');
     const SKIP = new Set(['BUTTON', 'SVG', 'svg', 'STYLE', 'SCRIPT', 'NOSCRIPT', 'TEMPLATE']);
+    const isSrOnly = (el) => /\bsr-only\b/.test((el.className && el.className.toString) ? el.className.toString() : '');
 
     const inline = (node) => {
       let out = '';
@@ -206,7 +271,7 @@ export async function assistantMarkdown(page) {
         if (child.nodeType === Node.TEXT_NODE) { out += child.textContent; continue; }
         if (child.nodeType !== Node.ELEMENT_NODE) continue;
         const el = child;
-        if (SKIP.has(el.tagName)) continue;
+        if (SKIP.has(el.tagName) || isSrOnly(el)) continue;
         if (el.hasAttribute('data-math-source')) {
           const tex = el.getAttribute('data-math-source').trim();
           out += isDisplayMath(el) ? `\n$$\n${tex}\n$$\n` : `$${tex}$`;
@@ -242,7 +307,7 @@ export async function assistantMarkdown(page) {
         }
         if (child.nodeType !== Node.ELEMENT_NODE) continue;
         const el = child;
-        if (SKIP.has(el.tagName)) continue;
+        if (SKIP.has(el.tagName) || isSrOnly(el)) continue;
         if (el.hasAttribute('data-math-source')) {
           const tex = el.getAttribute('data-math-source').trim();
           parts.push(isDisplayMath(el) ? `$$\n${tex}\n$$` : `$${tex}$`);
@@ -311,6 +376,23 @@ export async function assistantMarkdown(page) {
  */
 export async function dumpAllMessages(page) {
   return await page.evaluate(() => {
+    // 2026-09-28 UI: user and assistant units, keyed "<turn>:<n>:<role>".
+    const units = [...document.querySelectorAll('[data-chatgpt-search-unit-key]')]
+      .filter((u) => /:(user|assistant)$/.test(u.getAttribute('data-chatgpt-search-unit-key')));
+    if (units.length > 0) {
+      return units.map((u) => {
+        const role = u.getAttribute('data-chatgpt-search-unit-key').split(':').pop();
+        const body = role === 'user'
+          ? u.querySelector('[data-user-message-bubble]')
+          : u.querySelector('[data-chatgpt-selection-message-id]');
+        return {
+          role,
+          id: (body && body.getAttribute('data-chatgpt-selection-message-id'))
+            || u.getAttribute('data-chatgpt-search-message-ids'),
+          text: ((body || u).innerText || ''),
+        };
+      });
+    }
     const nodes = [...document.querySelectorAll('[data-message-author-role]')];
     return nodes.map((n) => ({
       role: n.getAttribute('data-message-author-role'),
@@ -323,6 +405,13 @@ export async function dumpAllMessages(page) {
 /** True iff the latest assistant turn shows the copy-message button. */
 export async function assistantTurnHasCopyButton(page) {
   return await page.evaluate(() => {
+    // 2026-09-28 UI: the last exchange's action-bar "Copy" button (not the user's "Copy message").
+    const exchanges = [...document.querySelectorAll('[data-turn-key]')];
+    if (exchanges.length > 0) {
+      const last = exchanges[exchanges.length - 1];
+      return [...last.querySelectorAll('button[aria-label="Copy"], button[aria-label="Copy response"]')]
+        .some((b) => !b.closest('[data-chatgpt-search-unit-key$=":user"]'));
+    }
     // Turns are <section data-turn="assistant"> since 2026-09 (<article> +
     // "ChatGPT said:" before).
     const articles = [...document.querySelectorAll(
@@ -413,6 +502,15 @@ export async function extractAssistantResponse(page, fallbackOverride = '') {
 
   try {
     const copied = await page.evaluate(() => {
+      const exchanges = [...document.querySelectorAll('[data-turn-key]')];
+      if (exchanges.length > 0) {
+        const last = exchanges[exchanges.length - 1];
+        const btn = [...last.querySelectorAll('button[aria-label="Copy"], button[aria-label="Copy response"]')]
+          .find((b) => !b.closest('[data-chatgpt-search-unit-key$=":user"]'));
+        if (!btn) return false;
+        btn.click();
+        return true;
+      }
       const articles = [...document.querySelectorAll(
         'section[data-testid^="conversation-turn-"], article[data-testid^="conversation-turn-"]')];
       const assistantArticle = [...articles].reverse().find((article) =>

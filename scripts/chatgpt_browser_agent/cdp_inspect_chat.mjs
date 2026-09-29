@@ -29,7 +29,7 @@ try {
   await page.goto(chatUrl, { waitUntil: 'domcontentloaded' });
   await new Promise(r => setTimeout(r, 6000));
   try {
-    await page.waitForSelector('[data-message-author-role="assistant"]', { timeout: 12000 });
+    await page.waitForSelector('[data-message-author-role="assistant"], [data-chatgpt-search-unit-key$=":assistant"]', { timeout: 12000 });
   } catch { /* may still be generating */ }
   await new Promise(r => setTimeout(r, 2500));
 

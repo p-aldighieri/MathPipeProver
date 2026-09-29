@@ -72,9 +72,10 @@ try {
     process.exit(1);
   }
 
-  const finalPill = await readPill(page);
-  console.log('Final pill:', finalPill);
-  if (isTargetPill(finalPill)) {
+  const finalState = await readPickerState(page);
+  const finalPill = finalState.pill;
+  console.log('Final picker:', JSON.stringify(finalState));
+  if (isTargetState(finalState)) {
     console.log(`MODEL: ${EFFORT_LABEL} target (confirmed)`);
     await close();
     process.exit(0);

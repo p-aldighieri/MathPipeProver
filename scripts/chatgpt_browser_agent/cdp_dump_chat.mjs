@@ -31,7 +31,7 @@ try {
   await page.goto(chatUrl, { waitUntil: 'domcontentloaded' });
   await new Promise(r => setTimeout(r, 6000));
   try {
-    await page.waitForSelector('[data-message-author-role="assistant"]', { timeout: 15000 });
+    await page.waitForSelector('[data-message-author-role="assistant"], [data-chatgpt-search-unit-key$=":assistant"]', { timeout: 15000 });
   } catch { /* fall through; dumpAllMessages will return [] */ }
   // Ensure DOM fully populated by scrolling to bottom.
   await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
