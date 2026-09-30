@@ -381,6 +381,47 @@ export async function assistantMarkdown(page) {
 }
 
 /**
+ * Source of a document the last answer delivered as a card ("LaTeX document ·
+ * Edit, preview, and download PDF"), or '' if there is none.
+ *
+ * 2026-09-29/30: writer-style answers from GPT-6 (Pro and Extra High) often
+ * come back as a document in the side panel, even when told not to. The card
+ * has an "Open document" button; the panel is a CodeMirror 6 editor that
+ * renders only the visible lines, so the full text is read from the editor
+ * state, reached through the content element's `cmTile.view`.
+ */
+export async function openDocumentSource(page) {
+  const opened = await page.evaluate(() => {
+    const units = [...document.querySelectorAll('[data-chatgpt-search-unit-key$=":assistant"]')];
+    const unit = units[units.length - 1];
+    const btn = unit && [...unit.querySelectorAll('button')]
+      .find((b) => /open document/i.test(`${b.getAttribute('aria-label') || ''} ${b.innerText || ''}`));
+    if (!btn) return false;
+    btn.click();
+    return true;
+  });
+  if (!opened) return '';
+  for (let i = 0; i < 20; i++) {
+    await page.waitForTimeout(1000);
+    const text = await page.evaluate(() => {
+      const el = document.querySelector('.cm-content');
+      if (!el) return '';
+      const seen = new Set();
+      const find = (o, depth) => {
+        if (!o || typeof o !== 'object' || seen.has(o) || depth > 4) return null;
+        seen.add(o);
+        try { if (o.state && o.state.doc && typeof o.state.doc.toString === 'function') return o.state.doc.toString(); } catch { /* keep looking */ }
+        for (const k of Object.keys(o)) { const v = find(o[k], depth + 1); if (v) return v; }
+        return null;
+      };
+      return find(el.cmTile || el.cmView, 0) || '';
+    }).catch(() => '');
+    if (text) return text;
+  }
+  return '';
+}
+
+/**
  * Dump every message (user + assistant) in the current chat as
  * structured objects. Used by cdp_dump_chat.mjs for full transcript
  * export.

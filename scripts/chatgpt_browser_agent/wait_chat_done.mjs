@@ -48,7 +48,7 @@
  */
 import fs from 'fs';
 import { attachCDP } from './lib/browser.mjs';
-import { extractChatId, latestAssistantText, chatTurnState, assistantMarkdown } from './lib/poll.mjs';
+import { extractChatId, latestAssistantText, chatTurnState, assistantMarkdown, openDocumentSource } from './lib/poll.mjs';
 import { isDeepResearchWorking } from './lib/model_pill.mjs';
 
 const args = process.argv.slice(2);
@@ -264,6 +264,19 @@ try {
         lastText = '';
         stableCycles = 0;
         continue;
+      }
+      // Still a card after the reload: the answer is a document in the side panel.
+      // Open it and take its source from the editor.
+      if (settled && ready && !deepResearch && lastText.length < minStableLength
+          && /document\s*·\s*Edit, preview/i.test(lastText)) {
+        const source = await openDocumentSource(page).catch(() => '');
+        if (source.trim()) {
+          const lang = /latex/i.test(lastText) ? 'latex' : /markdown/i.test(lastText) ? 'markdown' : '';
+          const body = '```' + lang + '\n' + source.replace(/\n$/, '') + '\n```';
+          fs.writeFileSync(outPath, `${body}\n`, 'utf-8');
+          console.log(`DONE after ${elapsed()}: the answer was a document; wrote its source (${source.length} chars) to ${outPath}`);
+          await finish(0);
+        }
       }
       if (settled && ready && !deepResearch && lastText.length < minStableLength) {
         fs.writeFileSync(outPath, `${lastText}\n`, 'utf-8');
