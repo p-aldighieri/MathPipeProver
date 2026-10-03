@@ -153,6 +153,33 @@ async function copyFromResearchWidget(page) {
   if (process.platform !== 'darwin') {
     throw new Error('--widget-copy reads the macOS clipboard; elsewhere use the widget\'s Export to Markdown.');
   }
+  // 2026-10-03 UI (Deep Research as a plugin): iframe titled "Deep research"
+  // whose nested about:blank frame is scriptable and has an "Export" button
+  // with "Copy contents" / "Export to Markdown|Word|PDF".
+  const pluginFrame = page.locator('iframe[title="Deep research"]').last();
+  if ((await pluginFrame.count()) > 0) {
+    await pluginFrame.scrollIntoViewIfNeeded();
+    await sleep(1500);
+    const inner = page.frames().find((f) => f.parentFrame()
+      && /web-sandbox\.oaiusercontent\.com/.test(f.parentFrame().url())
+      && f.childFrames().length === 0);
+    if (inner && (await inner.getByRole('button', { name: 'Export' }).count()) > 0) {
+      const previous = readClipboard();
+      const sentinel = `__mpp_widget_copy_${Date.now()}__`;
+      writeClipboard(sentinel);
+      try {
+        await inner.getByRole('button', { name: 'Export' }).first().click();
+        await sleep(1200);
+        await inner.getByText(/^Copy contents$/i).first().click();
+        await sleep(2500);
+        const text = readClipboard();
+        if (!text || text === sentinel) return '';
+        return text.replace(/[ \t]*\ue200[^\ue201]*\ue201/g, '').trim();
+      } finally {
+        writeClipboard(previous ?? '');
+      }
+    }
+  }
   const frame = page.locator('iframe[title="internal://deep-research"]').last();
   if ((await frame.count()) === 0) throw new Error('No Deep Research widget in this chat.');
   await frame.scrollIntoViewIfNeeded();
