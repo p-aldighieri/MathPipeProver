@@ -57,8 +57,9 @@ Options:
   --request-file PATH          Request markdown file produced by external_agent.
   --response-file PATH         Response markdown file to write back for resume.
   --attach-file PATH           Extra chat attachment to upload with the request. Repeatable.
-                               At most 3 (the model opens 4 files per message,
-                               request included); send more in a follow-up.
+                               At most 3, or 4 with --inline-request (the model
+                               opens 4 files per message, an attached request
+                               included); send more in a follow-up.
   --chat-url URL              Existing chat URL to reopen for recovery.
   --chat-url-file PATH         Optional file to write the submitted chat URL.
   --log-json PATH              Optional JSON session log path.
@@ -466,9 +467,8 @@ async function runSubmit(page, args) {
   const logPath = args.logJson || args.responseFile.replace(/\.md$/i, "_session.json");
   const effortLabel = args.deepResearch ? EFFORT_LABEL_DR : EFFORT_LABEL;
 
-  // Pacing: bursts of submissions trigger ChatGPT's "requests too quickly".
+  // Pacing (the wait itself runs in main, before this tab is opened).
   const pacingKey = args.cdpUrl || args.profileDir;
-  if (!args.dryRun) await respectSubmitGap(pacingKey);
   await openProject(page, args.projectUrl, args.waitForLoginSeconds);
   const draftCleanup = await prepareComposerForSubmit(page, args);
   if (args.deepResearch) {
@@ -598,6 +598,10 @@ async function main() {
     args.command === "recover" ||
     args.command === "inspect" ||
     (args.command === "submit" && args.pageMode === "new");
+  // Pacing: bursts of submissions trigger ChatGPT's "requests too quickly".
+  // Wait before opening a tab: a blank tab left idle through the wait was
+  // closed under us on 2026-10-03 ("Target page ... has been closed").
+  if (args.command === "submit" && !args.dryRun) await respectSubmitGap(args.cdpUrl || args.profileDir);
   let page, createdPage;
   if (needsDedicatedPage) {
     page = await runtime.context.newPage();

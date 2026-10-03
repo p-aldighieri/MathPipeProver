@@ -129,6 +129,8 @@ async function waitForChatUrl(page) {
 
 let close = async () => {};
 try {
+  // Pace before opening a tab: an idle blank tab can be closed during the wait.
+  if (!dryRun) await respectSubmitGap(port);
   const att = await attachCDP({ port });
   close = att.close;
   const context = att.context;
@@ -146,7 +148,6 @@ try {
     try { await page.close(); } catch { /* tab already gone */ }
   };
 
-  if (!dryRun) await respectSubmitGap(port);
   await page.goto(projectUrl, { waitUntil: 'domcontentloaded', timeout });
   await ensureChatReady(page, 300);
   await page.waitForTimeout(3000);

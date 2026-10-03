@@ -195,12 +195,19 @@ open -na "Google Chrome" --args --remote-debugging-port=PORT \
   ```bash
   # Copy auth files from an existing profile
   cp SOURCE_PROFILE/"Local State" TARGET_PROFILE/   # cookie-encryption key — REQUIRED
-  cp -r SOURCE_PROFILE/Default/Network/Cookies TARGET_PROFILE/Default/Network/
+  # Cookies: Default/Cookies on Chrome 154 (macOS, 2026-10-03); older builds used Default/Network/Cookies
+  mkdir -p TARGET_PROFILE/Default
+  cp SOURCE_PROFILE/Default/Cookies TARGET_PROFILE/Default/ 2>/dev/null \
+    || { mkdir -p TARGET_PROFILE/Default/Network; cp SOURCE_PROFILE/Default/Network/Cookies TARGET_PROFILE/Default/Network/; }
   cp -r SOURCE_PROFILE/Default/"Local Storage" TARGET_PROFILE/Default/
   cp -r SOURCE_PROFILE/Default/IndexedDB TARGET_PROFILE/Default/
   cp -r SOURCE_PROFILE/Default/"Session Storage" TARGET_PROFILE/Default/
   ```
   Then launch Chrome with the new profile. The ChatGPT session will be pre-authenticated.
+  Find a project's URL without clicking (the 2026-10 sidebar expands a project in place
+  instead of navigating): from the chatgpt.com page, fetch
+  `/backend-api/gizmos/snorlax/sidebar` with the session's bearer token and read
+  `gizmo.gizmo.short_url`; the project URL is `https://chatgpt.com/g/<short_url>/project`.
   **The profile-root `Local State` file is load-bearing** (verified 2026-06-12): Chrome
   encrypts `Cookies` with the `os_crypt` key stored there. Copying `Default/` alone yields
   a logged-out session because the new profile generates a fresh key and cannot decrypt
