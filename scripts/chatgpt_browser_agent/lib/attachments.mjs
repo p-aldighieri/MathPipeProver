@@ -224,7 +224,7 @@ export async function assertAttachmentsReady(page, filePaths) {
 }
 
 /** After Send: the expected file names that the last user message does not carry. */
-export async function missingSentAttachments(page, filePaths, { timeoutMs = 20000 } = {}) {
+export async function missingSentAttachments(page, filePaths, { timeoutMs = 20000, reloadOnce = true } = {}) {
   const expected = filePaths.map((item) => path.basename(path.resolve(item)));
   if (expected.length === 0) return [];
   const started = Date.now();
@@ -250,6 +250,14 @@ export async function missingSentAttachments(page, filePaths, { timeoutMs = 2000
     missing = expected.filter((name) => !names.includes(name));
     if (missing.length === 0) return [];
     await sleep(1000);
+  }
+  // A Deep Research send (2026-10-03) had not rendered the sent message 20 s
+  // later, although both files were on it; one reload showed them. Reload once
+  // before reporting files missing.
+  if (reloadOnce && /\/c\/[0-9a-f-]{8,}/i.test(page.url())) {
+    await page.reload({ waitUntil: 'domcontentloaded' }).catch(() => {});
+    await sleep(5000);
+    return missingSentAttachments(page, filePaths, { timeoutMs, reloadOnce: false });
   }
   return missing;
 }

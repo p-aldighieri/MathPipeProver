@@ -328,6 +328,11 @@ async function setPower(page) {
  *     `<span class="...text-token-text-accent...">Deep research</span>`.
  *     `isDeepResearchActive` detects that chip (with a legacy fallback to the
  *     old `aria-label="Deep research, click to remove"` button).
+ *     2026-10-03: DR became a plugin ("Deep Research App"); the chip is now an
+ *     app-mention atom `<span app-mention-name="deep-research"
+ *     data-prompt-link-label="$deep-research">` with no accent class, and
+ *     clicking it opens Settings > Plugins. Detection checks the attribute
+ *     first; the menu-row locator skips text inside the composer.
  *
  *   - The composer pill STAYS on the power label while DR is active, so the
  *     pill cannot distinguish DR from plain Pro; `ensureExtendedPro` must
@@ -359,6 +364,9 @@ export async function isDeepResearchActive(page) {
       '[role="textbox"].ProseMirror, .ProseMirror[contenteditable="true"], #prompt-textarea'
     );
     if (editor) {
+      // 2026-10-03 UI: DR is an app mention atom,
+      // <span app-mention-name="deep-research" data-prompt-link-label="$deep-research">.
+      if (editor.querySelector('[app-mention-name="deep-research"], [data-prompt-link-label="$deep-research"]')) return true;
       const chip = [...editor.querySelectorAll('span, a, button')].some((el) =>
         /^\s*Deep research\s*$/i.test(el.textContent || '') &&
         /text-token-text-accent/.test((el.className || '').toString())
@@ -473,7 +481,10 @@ export async function ensureDeepResearch(page) {
   }
   await addBtn.click();
 
-  const drRow = page.getByText(DR_MENUITEM_TEXT_PATTERN).first();
+  // Skip any "Deep research" text inside the composer: since 2026-10-03 the
+  // active chip is an app mention that links to Settings > Plugins.
+  const drRow = page.getByText(DR_MENUITEM_TEXT_PATTERN)
+    .and(page.locator(':not([contenteditable="true"] *)')).first();
   try {
     await drRow.waitFor({ state: 'visible', timeout: 6000 });
   } catch {
