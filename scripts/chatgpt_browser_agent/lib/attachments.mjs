@@ -57,6 +57,14 @@
  * Remove buttons sit under the tile's own click target, so they are clicked
  * through the DOM.
  *
+ * ## Renamed uploads
+ *
+ * Since 2026-10-12 ChatGPT renames an upload whose name already exists in the
+ * account's file library: `paper.tex` comes back as `paper(1).tex` or
+ * `paper(20261013-014420).tex`, on the composer tile and on the sent message.
+ * Every name check below therefore accepts one bracketed suffix before the
+ * extension (uploadedNameMatches).
+ *
  * ## Four files per message
  *
  * On 2026-09-21 a GPT-6 Pro chat was sent seven files (the request plus six
@@ -86,6 +94,19 @@ export function assertAttachmentBudget(filePaths) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** Regex source for the labels ChatGPT may give an upload of `baseName` (see "Renamed uploads"). */
+function uploadNamePattern(baseName) {
+  const ext = path.extname(baseName);
+  const stem = baseName.slice(0, baseName.length - ext.length);
+  const escape = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return `^${escape(stem)}(?:\\([^()]*\\))?${escape(ext)}$`;
+}
+
+/** Whether a tile or sent-file label is the upload of `baseName`, possibly renamed. */
+export function uploadedNameMatches(label, baseName) {
+  return new RegExp(uploadNamePattern(baseName)).test(label || '');
+}
+
 // Remove buttons of composer attachment tiles, in either markup (see the header).
 const REMOVE_BUTTON_SELECTOR = [
   'form button[aria-label^="Remove file"]',
@@ -94,17 +115,17 @@ const REMOVE_BUTTON_SELECTOR = [
 
 /** The composer tile of one file: 'absent', 'uploading' (progress ring shown) or 'ready'. */
 async function tileState(page, baseName) {
-  return page.evaluate((name) => {
-    const q = JSON.stringify(name);
-    const surface = document.querySelector(`form button.composer-attachment-surface[aria-label=${q}]`);
+  return page.evaluate((pattern) => {
+    const matches = (element) => new RegExp(pattern).test(element.getAttribute('aria-label') || '');
+    const surface = [...document.querySelectorAll('form button.composer-attachment-surface[aria-label]')].find(matches);
     const tile = surface
       ? (surface.closest('[class*="group/composer-attachment"]') || surface.parentElement)
-      : document.querySelector(`form [role="group"][aria-label=${q}]`);
+      : [...document.querySelectorAll('form [role="group"][aria-label]')].find(matches);
     if (!tile) return 'absent';
     const ring = [...tile.querySelectorAll('svg circle[stroke-dasharray], [role="progressbar"], [aria-busy="true"]')]
       .some((el) => el.getClientRects().length > 0);
     return ring ? 'uploading' : 'ready';
-  }, baseName);
+  }, uploadNamePattern(baseName));
 }
 
 /** Names on the composer's attachment tiles. */
@@ -215,8 +236,8 @@ export async function assertAttachmentsReady(page, filePaths) {
     await attachFile(page, filePaths[index]);
   }
   const present = await composerTileNames(page);
-  const missing = expected.filter((name) => !present.includes(name));
-  const extra = present.filter((name) => !expected.includes(name));
+  const missing = expected.filter((name) => !present.some((label) => uploadedNameMatches(label, name)));
+  const extra = present.filter((label) => !expected.some((name) => uploadedNameMatches(label, name)));
   if (missing.length || extra.length) {
     throw new Error(`Composer attachments do not match the submission: missing ${missing.join(', ') || '(none)'}; `
       + `unexpected ${extra.join(', ') || '(none)'}. Refusing to send.`);
@@ -247,7 +268,7 @@ export async function missingSentAttachments(page, filePaths, { timeoutMs = 2000
         .map((element) => element.getAttribute('aria-label'))
         .concat([...turn.querySelectorAll('div.truncate')].map((element) => element.textContent.trim()));
     }).catch(() => []);
-    missing = expected.filter((name) => !names.includes(name));
+    missing = expected.filter((name) => !names.some((label) => uploadedNameMatches(label, name)));
     if (missing.length === 0) return [];
     await sleep(1000);
   }

@@ -39,10 +39,12 @@
  *     aria-valuenow; the slider root carries data-max="true" at the top step).
  *     The menuitem takes ArrowLeft/ArrowRight (aria-keyshortcuts) to move one
  *     step; screen-reader text reads e.g. "Pro, 5 of 5.". The top step is Pro.
- *   - `[role="menuitemradio"]` family radios: "Latest" (= GPT-6 today),
- *     "GPT-5.6 Sol", "GPT-5.5" ("Leaving on October 14").
+ *   - `[role="menuitemradio"]` family radios: "Latest" (= GPT-6) until
+ *     2026-10; since 2026-10-12 "GPT-6", "GPT-5.6 Sol", "GPT-5.5" ("Leaving on
+ *     October 14"), with no "Latest" row and a bare "Pro" header.
  *
- * Pipeline target: family radio "Latest" + Power at max ⇒ header "6 Pro".
+ * Pipeline target: the newest family (radio "Latest" when it exists, else the
+ * highest "GPT-N" radio) + Power at max ⇒ header "6 Pro" or bare "Pro".
  * The gate (isTargetState): the pill's tier must read "Pro", and the family
  * — from the pill when it shows one, else from the "Select model" header,
  * else from the checked radio — must be a model version ≥
@@ -50,7 +52,9 @@
  * silent fallback to 5.x is refused.
  *
  * Overrides (env):
- *   MPP_MODEL_FAMILY        family radio to select (default "Latest").
+ *   MPP_MODEL_FAMILY        family radio to select, by its exact label (default:
+ *                           "Latest" if present, else the highest "GPT-N" radio
+ *                           with N ≥ MPP_MIN_MODEL_VERSION).
  *   MPP_MIN_MODEL_VERSION   minimum accepted pill family version (default 6).
  *   MPP_POWER_TIER          Power step to select, by its pill label (default "Pro");
  *                           e.g. "Extra High" for prose work that does not need Pro.
@@ -98,8 +102,9 @@ const HEADER_SELECTOR = '[role="menuitem"][aria-label="Select model"]';
 // MPP_POWER_TIER picks a lower Power step by its label (e.g. "Extra High") for
 // work that does not need Pro, such as revising prose.
 export const TARGET_TIER = (process.env.MPP_POWER_TIER || 'Pro').trim();
-const FAMILY_RADIO_LABEL = process.env.MPP_MODEL_FAMILY || 'Latest';
+const FAMILY_RADIO_LABEL = process.env.MPP_MODEL_FAMILY || '';
 const MIN_MODEL_VERSION = Number(process.env.MPP_MIN_MODEL_VERSION || '6');
+const FAMILY_DESCRIPTION = FAMILY_RADIO_LABEL || `"Latest" or GPT-${MIN_MODEL_VERSION}+`;
 
 // Strings emitted into the session-log JSON (`base_model`, `effort_mode`).
 // Informational for downstream consumers.
@@ -127,6 +132,32 @@ function versionOk(family) {
   return Number.isFinite(version) && version >= MIN_MODEL_VERSION;
 }
 
+/** Version of a family radio labelled "GPT-6", "GPT-5.6 Sol", ...; null otherwise. */
+function radioVersion(label) {
+  const m = String(label || '').match(/^GPT-(\d+(?:\.\d+)?)\b/i);
+  return m ? Number.parseFloat(m[1]) : null;
+}
+
+/** Whether a family radio label is the pipeline target (see MPP_MODEL_FAMILY). */
+function familyRadioOk(label) {
+  if (FAMILY_RADIO_LABEL) return label === FAMILY_RADIO_LABEL;
+  if (label === 'Latest') return true;
+  const version = radioVersion(label);
+  return version != null && version >= MIN_MODEL_VERSION;
+}
+
+/** Index of the radio to select among the labels, or -1. */
+function targetRadioIndex(labels) {
+  if (FAMILY_RADIO_LABEL) return labels.indexOf(FAMILY_RADIO_LABEL);
+  if (labels.includes('Latest')) return labels.indexOf('Latest');
+  let best = -1;
+  labels.forEach((label, index) => {
+    const version = radioVersion(label);
+    if (version != null && version >= MIN_MODEL_VERSION && (best < 0 || version > radioVersion(labels[best]))) best = index;
+  });
+  return best;
+}
+
 /**
  * Pill-level check: the target tier, and a family ≥ MIN_MODEL_VERSION when
  * the pill shows one. Since 2026-09-28 the pill is bare ("Pro"), so this
@@ -148,7 +179,7 @@ export function isTargetState({ pill, header, familyRadio }) {
   if (parsePill(pill).family != null) return true;
   const h = parsePill(header);
   if (h.family != null) return h.tier === TARGET_TIER && versionOk(h.family);
-  return familyRadio === FAMILY_RADIO_LABEL;
+  return familyRadioOk(familyRadio);
 }
 
 /**
@@ -241,13 +272,11 @@ export async function readPickerState(page) {
  * simple view with the menu still open.
  */
 async function selectFamily(page) {
-  const idx = await page.evaluate((label) => {
-    const rows = [...document.querySelectorAll('[role="menuitemradio"]')];
-    return rows.findIndex((r) => (r.innerText || '').split('\n')[0].trim() === label);
-  }, FAMILY_RADIO_LABEL);
+  const labels = await page.evaluate(() => [...document.querySelectorAll('[role="menuitemradio"]')]
+    .map((r) => (r.innerText || '').split('\n')[0].trim()));
+  const idx = targetRadioIndex(labels);
   if (idx < 0) {
-    const { radios } = await snapshotOpenPicker(page);
-    throw new Error(`No model-family radio "${FAMILY_RADIO_LABEL}" in picker (saw ${JSON.stringify(radios)}).`);
+    throw new Error(`No model-family radio ${FAMILY_DESCRIPTION} in picker (saw ${JSON.stringify(labels)}).`);
   }
   const radio = page.locator('[role="menuitemradio"]').nth(idx);
   if ((await radio.getAttribute('aria-checked')) === 'true') return;
@@ -262,7 +291,7 @@ async function selectFamily(page) {
   await radio.click({ timeout: 8000 });
   await sleep(700);
   if ((await radio.getAttribute('aria-checked').catch(() => null)) !== 'true' && await isMenuOpen(page)) {
-    throw new Error(`Clicked family radio "${FAMILY_RADIO_LABEL}" but it did not become checked.`);
+    throw new Error(`Clicked family radio "${labels[idx]}" but it did not become checked.`);
   }
   // Selecting a radio may close the menu; reopen so Power can be set.
   if (!(await isMenuOpen(page))) await openMenu(page);
@@ -553,7 +582,7 @@ export async function ensureExtendedPro(page) {
       `after fix attempt, not the ${EFFORT_LABEL} target ` +
       `(tier "${TARGET_TIER}" on model family >= ${MIN_MODEL_VERSION}). ` +
       `Refusing to proceed (would silently use a weaker model). ` +
-      `Set "${FAMILY_RADIO_LABEL}" + Power "${TARGET_TIER}" manually in the composer and retry.`
+      `Set family ${FAMILY_DESCRIPTION} + Power "${TARGET_TIER}" manually in the composer and retry.`
     );
   }
 }

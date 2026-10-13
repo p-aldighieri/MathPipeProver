@@ -2,136 +2,102 @@
 /**
  * cg_create_project.mjs — create a ChatGPT project with PROJECT-ONLY memory.
  *
- * Usage: node cg_create_project.mjs --port 9228 --name "Project Name" [--shot path.png]
+ * Usage: node cg_create_project.mjs --port 9228 --name "Project Name" [--shot path.png] [--dry-run]
  *
- * Flow (verified 2026-05-25 UI; entry point re-verified 2026-06-12): go to
- * /projects -> "New project" (icon-only button, aria-label; text fallback for
- * the pre-06-12 UI) -> fill projectName -> gear "Project settings" -> select
- * "Project-only" memory radio -> VERIFY checked (memory setting is IMMUTABLE
- * after creation, so abort if not confirmed) -> Create project.
+ * Flow (verified 2026-10-12 UI): open a fresh tab on /projects -> "Create" (text
+ * button, top right) -> fill input[name="project-name"] in the "Create project"
+ * dialog -> open the "Default memory" menu button in the dialog footer -> pick the
+ * "Project-only memory" radio -> VERIFY: re-opened, that radio is aria-checked, and
+ * the menu button reads "Project-only memory" (memory is IMMUTABLE after creation,
+ * so abort if not confirmed) -> "Create project".
+ * --dry-run runs every step except the final Create click. The tab is closed on exit.
  * Prints "PROJECT_URL: <url>" on success.
+ * Exit codes: 0 ok; 1 error; 2 radio not found; 3 Project-only not confirmed;
+ * 4 menu would not close; 5 dialog would not open; 6/7 menu would not open; 8 no
+ * enabled "Create project" button.
  */
-import { chromium } from 'playwright';
+import { attachCDP } from './lib/browser.mjs';
+
 const args = process.argv.slice(2);
-let port = 9228, name = '', shot = '';
+let port = 9228, name = '', shot = '', dryRun = false;
 for (let i = 0; i < args.length; i++) {
   if (args[i] === '--port') port = parseInt(args[++i], 10);
   else if (args[i] === '--name') name = args[++i];
   else if (args[i] === '--shot') shot = args[++i];
+  else if (args[i] === '--dry-run') dryRun = true;
 }
 if (!name) { console.error('ERROR: --name required'); process.exit(1); }
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+class Abort extends Error { constructor(code, msg) { super(msg); this.code = code; } }
+const abort = (code, msg) => { throw new Abort(code, msg); };
 
-const browser = await chromium.connectOverCDP(`http://localhost:${port}`);
+const { context, close } = await attachCDP({ port });
+const page = await context.newPage();
 try {
-  const ctx = browser.contexts()[0];
-  let page = ctx.pages().find(p => p.url().includes('chatgpt.com')) || ctx.pages()[0];
   await page.bringToFront();
   await page.goto('https://chatgpt.com/projects', { waitUntil: 'domcontentloaded' });
-  await sleep(6000);
 
-  // Robust helpers. The popover open/close used to be a single blind click + fixed
-  // sleep, which races against slow popover rendering: re-clicking the gear while the
-  // popover is mid-open TOGGLES it shut. These helpers click once then POLL, and only
-  // re-click after a full poll window with nothing rendered.
-  const countRadios = async () => page.evaluate(() => document.querySelectorAll('[role="menuitemradio"]').length);
-  const clickLabel = async (label) => page.evaluate((l) => {
-    const b = [...document.querySelectorAll('button')].find(x => (x.getAttribute('aria-label') || '') === l);
-    if (b) { b.click(); return true; } return false;
-  }, label);
-  const openGear = async () => {
-    for (let attempt = 0; attempt < 3; attempt++) {
-      if ((await countRadios()) > 0) return true;
-      await clickLabel('Project settings');
-      for (let t = 0; t < 16; t++) { await sleep(300); if ((await countRadios()) > 0) return true; }
-    }
-    return (await countRadios()) > 0;
-  };
-  const closePopover = async () => {
-    // Close the gear/memory popover WITHOUT pressing Escape. A stray Escape landing after
-    // the popover has already closed bubbles up to the parent "Create project" dialog and
-    // dismisses it — which is exactly what made the later Create-project click time out for
-    // the full 30s. Prefer toggling the gear shut, with a neutral in-modal click as fallback.
-    for (let attempt = 0; attempt < 4 && (await countRadios()) > 0; attempt++) {
-      await clickLabel('Project settings');
-      for (let t = 0; t < 8; t++) { await sleep(200); if ((await countRadios()) === 0) return true; }
-      await page.evaluate(() => {
-        const lbl = [...document.querySelectorAll('label, h1, h2')]
-          .find(e => /Project name|Create project/i.test(e.textContent || ''));
-        if (lbl) lbl.click();
-      });
-      for (let t = 0; t < 8; t++) { await sleep(200); if ((await countRadios()) === 0) return true; }
-    }
-    return (await countRadios()) === 0;
-  };
-
-  // 2026-06-12 UI: "New project" is an icon-only button (aria-label only). It may
-  // live in a sidebar Playwright deems "not visible", so click via JS and poll for
-  // the dialog. Older UI used a visible-text sidebar entry — keep it as a fallback.
-  const nameInput = page.locator('input[name="projectName"]');
-  let opened = false;
-  for (let i = 0; i < 8 && !opened; i++) {
-    if (!(await clickLabel('New project'))) {
-      try { await page.getByText('New project', { exact: true }).first().click({ timeout: 2000 }); } catch {}
-    }
-    await sleep(1500);
-    if ((await nameInput.count()) > 0) opened = true;
+  const entry = page.getByRole('button', { name: 'Create', exact: true }).first();
+  const dialog = page.locator('[role="dialog"]').filter({ has: page.locator('input[name="project-name"]') });
+  const nameInput = dialog.locator('input[name="project-name"]');
+  await entry.waitFor({ state: 'visible', timeout: 30000 }).catch(() => {});
+  for (let i = 0; i < 3 && !(await nameInput.isVisible()); i++) {
+    await entry.click({ timeout: 5000 }).catch(() => {});
+    await nameInput.waitFor({ state: 'visible', timeout: 5000 }).catch(() => {});
   }
-  if (!opened) { console.error('ABORT: could not open New project dialog.'); process.exit(5); }
-
-  await nameInput.waitFor({ timeout: 8000 });
+  if (!(await nameInput.isVisible())) abort(5, 'could not open the Create project dialog.');
   await nameInput.fill(name);
-  await sleep(400);
 
-  // Open the "Project settings" gear (the memory menu)
-  if (!(await openGear())) { console.error('ABORT: could not open Project settings popover.'); process.exit(6); }
+  // Memory is a Radix menu: the trigger's aria-expanded tracks it, and clicking a
+  // radio item selects it and closes the menu. Never press Escape here: if the menu
+  // has already closed, Escape dismisses the whole dialog.
+  const memButton = dialog.locator('button[aria-haspopup="menu"]').filter({ hasText: /memory/i }).first();
+  const projectOnly = page.locator('[role="menu"] [role="menuitemradio"]').filter({ hasText: /project-only/i }).first();
+  const isOpen = async () => (await memButton.getAttribute('aria-expanded').catch(() => null)) === 'true';
+  const openMenu = async () => {
+    for (let i = 0; i < 3 && !(await isOpen()); i++) {
+      await memButton.click({ timeout: 5000 }).catch(() => {});
+      for (let t = 0; t < 10 && !(await isOpen()); t++) await sleep(300);
+    }
+    return isOpen();
+  };
+  const pickProjectOnly = async () => {
+    await projectOnly.click({ timeout: 5000 });
+    for (let t = 0; t < 10 && (await isOpen()); t++) await sleep(300);
+    return !(await isOpen());
+  };
 
-  // Click the "Project-only" memory radio
-  const clicked = await page.evaluate(() => {
-    const rs = [...document.querySelectorAll('[role="menuitemradio"]')];
-    const po = rs.find(r => /Project-only/i.test(r.innerText || ''));
-    if (po) { po.click(); return true; }
-    return false;
-  });
-  if (!clicked) { console.error('ABORT: "Project-only" radio not found — not creating.'); process.exit(2); }
-  await sleep(800);
+  if (!(await openMenu())) abort(6, 'could not open the memory menu.');
+  if (!(await projectOnly.count())) abort(2, '"Project-only memory" radio not found. Not creating.');
+  if (!(await pickProjectOnly())) abort(4, 'memory menu did not close after picking Project-only.');
 
-  // Selecting the radio CLOSES the popover. Re-open the gear to verify the choice stuck.
-  if (!(await openGear())) { console.error('ABORT: could not reopen gear to verify memory setting.'); process.exit(7); }
-  const state = await page.evaluate(() => {
-    const rs = [...document.querySelectorAll('[role="menuitemradio"]')];
-    const get = (re) => { const r = rs.find(x => re.test(x.innerText || '')); return r ? r.getAttribute('aria-checked') : 'absent'; };
-    return { projectOnly: get(/Project-only/i), def: get(/Default/i), n: rs.length };
-  });
+  // Re-open to read the radio state, then close it by re-picking the same item.
+  if (!(await openMenu())) abort(7, 'could not reopen the memory menu to verify.');
+  const checked = await projectOnly.getAttribute('aria-checked');
   if (shot) await page.screenshot({ path: shot });
-  console.log('Memory radio state (re-opened gear):', JSON.stringify(state));
-  if (state.projectOnly !== 'true') {
-    console.error(`ABORT: Project-only NOT confirmed checked (got ${state.projectOnly}). Not creating (setting is immutable).`);
-    process.exit(3);
+  if (!(await pickProjectOnly())) abort(4, 'memory menu did not close before Create.');
+  const label = ((await memButton.innerText()) || '').trim();
+  console.log('Memory state:', JSON.stringify({ projectOnlyChecked: checked, button: label }));
+  if (checked !== 'true' || !/^project-only memory$/i.test(label)) {
+    abort(3, `Project-only memory NOT confirmed (checked=${checked}, button="${label}"). Not creating (setting is immutable).`);
   }
 
-  // Close the memory popover before clicking Create (overlay blocks the Create button).
-  if (!(await closePopover())) { console.error('ABORT: could not close memory popover before Create.'); process.exit(4); }
-
-  // Create — poll for the enabled "Create project" button and click via the DOM. The old
-  // getByRole(...).click() used the 30s default timeout, so a modal that had been dismissed
-  // (e.g. by a stray Escape) silently burned the whole timeout before throwing. This fails
-  // fast/loud and tolerates the button living in a portal sibling of [role="dialog"].
-  let created = false;
-  for (let t = 0; t < 20 && !created; t++) {
-    created = await page.evaluate(() => {
-      const b = [...document.querySelectorAll('button')]
-        .find(x => /^create project$/i.test((x.textContent || '').trim()) && !x.disabled && x.offsetParent !== null);
-      if (b) { b.click(); return true; }
-      return false;
-    });
-    if (!created) await sleep(400);
+  const createBtn = dialog.getByRole('button', { name: 'Create project', exact: true });
+  for (let t = 0; t < 20 && !(await createBtn.isEnabled().catch(() => false)); t++) await sleep(400);
+  if (!(await createBtn.isEnabled().catch(() => false))) abort(8, '"Create project" button not found/enabled.');
+  if (dryRun) {
+    console.log('DRY RUN: all checks passed; stopping before "Create project". Nothing was created.');
+  } else {
+    await createBtn.click({ timeout: 5000 });
+    await page.waitForURL(/\/g\/g-p-[^/]+\/project/, { timeout: 20000 }).catch(() => {});
+    const url = page.url();
+    console.log('PROJECT_URL:', url);
+    if (!/\/g\/g-p-[^/]+\/project/.test(url)) console.error('WARN: URL does not look like a project URL — verify manually.');
   }
-  if (!created) { console.error('ABORT: "Create project" button not found/enabled — modal may have been dismissed.'); process.exit(8); }
-  await sleep(5500);
-  const url = page.url();
-  console.log('PROJECT_URL:', url);
-  if (!/\/g\/g-p-[^/]+/.test(url)) console.error('WARN: URL does not look like a project URL — verify manually.');
+} catch (e) {
+  console.error(e instanceof Abort ? `ABORT: ${e.message}` : e);
+  process.exitCode = e instanceof Abort ? e.code : 1;
 } finally {
-  await browser.close();
+  await page.close().catch(() => {});
+  await close();
 }
