@@ -97,7 +97,12 @@ export const PILL_SELECTOR = [
   'button.__composer-pill[aria-haspopup="menu"]',
 ].join(', ');
 const PICKER_SELECTOR = '[data-testid="composer-intelligence-picker-content"], [role="menu"]:has([role="menuitem"][aria-label="Power"])';
+// Since 2026-11 the page keeps other menus mounted but hidden (the sidebar's
+// "Organize sidebar" menu has its own menuitemradios "By project" / "In one
+// list"), so every picker query is scoped to the visible model menu.
+const PICKER_VISIBLE = '[data-testid="composer-intelligence-picker-content"]:visible, [role="menu"]:has([role="menuitem"][aria-label="Power"]):visible';
 const HEADER_SELECTOR = '[role="menuitem"][aria-label="Select model"]';
+const pickerLocator = (page) => page.locator(PICKER_VISIBLE).first();
 
 // MPP_POWER_TIER picks a lower Power step by its label (e.g. "Extra High") for
 // work that does not need Pro, such as revising prose.
@@ -220,28 +225,29 @@ async function closeMenu(page) {
 async function openMenu(page) {
   await closeMenu(page);
   await page.locator(PILL_SELECTOR).first().click();
-  await page.locator(`${PICKER_SELECTOR}, ${HEADER_SELECTOR}, [role="menuitemradio"]`).first()
-    .waitFor({ state: 'visible', timeout: 5000 });
+  await pickerLocator(page).waitFor({ state: 'visible', timeout: 5000 });
   await sleep(300);
 }
 
 /** Snapshot of the open picker. Caller must have opened it. */
 async function snapshotOpenPicker(page) {
-  return await page.evaluate((headerSel) => {
-    const header = (document.querySelector(headerSel)?.innerText || '')
+  return await page.evaluate(({ headerSel, pickerSel }) => {
+    const visible = (el) => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+    const root = [...document.querySelectorAll(pickerSel)].find(visible) || document;
+    const header = (root.querySelector(headerSel)?.innerText || '')
       .split('\n').map((s) => s.trim()).filter(Boolean).join(' ') || null;
-    const slider = document.querySelector('[role="slider"]');
+    const slider = root.querySelector('[role="slider"]');
     const now = slider ? Number(slider.getAttribute('aria-valuenow')) : null;
     const max = slider ? Number(slider.getAttribute('aria-valuemax')) : null;
     let familyRadio = null;
     const radios = [];
-    for (const r of document.querySelectorAll('[role="menuitemradio"]')) {
+    for (const r of root.querySelectorAll('[role="menuitemradio"]')) {
       const label = (r.innerText || '').split('\n')[0].trim();
       radios.push(label);
       if (r.getAttribute('aria-checked') === 'true') familyRadio = label;
     }
     return { header, powerNow: now, powerMax: max, familyRadio, radios };
-  }, HEADER_SELECTOR);
+  }, { headerSel: HEADER_SELECTOR, pickerSel: PICKER_SELECTOR });
 }
 
 /**
@@ -272,20 +278,21 @@ export async function readPickerState(page) {
  * simple view with the menu still open.
  */
 async function selectFamily(page) {
-  const labels = await page.evaluate(() => [...document.querySelectorAll('[role="menuitemradio"]')]
+  const picker = pickerLocator(page);
+  const labels = await picker.locator('[role="menuitemradio"]').evaluateAll((rs) => rs
     .map((r) => (r.innerText || '').split('\n')[0].trim()));
   const idx = targetRadioIndex(labels);
   if (idx < 0) {
     throw new Error(`No model-family radio ${FAMILY_DESCRIPTION} in picker (saw ${JSON.stringify(labels)}).`);
   }
-  const radio = page.locator('[role="menuitemradio"]').nth(idx);
+  const radio = picker.locator('[role="menuitemradio"]').nth(idx);
   if ((await radio.getAttribute('aria-checked')) === 'true') return;
 
   const advancedActive = async () => page.evaluate(() =>
     document.querySelector('[data-testid="composer-model-picker-slider-advanced-view"]')
       ?.getAttribute('data-active') === 'true');
   if (!(await advancedActive())) {
-    await page.locator(HEADER_SELECTOR).first().click();
+    await picker.locator(HEADER_SELECTOR).first().click();
     await sleep(700);
   }
   await radio.click({ timeout: 8000 });

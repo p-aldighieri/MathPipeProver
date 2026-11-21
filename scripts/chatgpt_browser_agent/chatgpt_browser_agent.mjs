@@ -347,6 +347,13 @@ async function prepareComposerForSubmit(page, args) {
     await clearComposerAttachments(page);
     await clearComposerText(page);
     clearedTextLength = await composerTextLength(page);
+    // A saved project draft can be restored a moment after the first clear
+    // (seen 2026-11-20 after a dry run); clear once more before giving up.
+    for (let attempt = 0; attempt < 2 && clearedTextLength > 2; attempt++) {
+      await page.waitForTimeout(1500);
+      await clearComposerText(page);
+      clearedTextLength = await composerTextLength(page);
+    }
     if (clearedTextLength > 2) {
       throw new Error(`Composer still contains ${clearedTextLength} characters after draft cleanup.`);
     }

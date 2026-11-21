@@ -219,7 +219,7 @@ open -na "Google Chrome" --args --remote-debugging-port=PORT \
 
 ## Model Configuration — CRITICAL
 
-The browser scripts enforce the current **Pro target: GPT-6 Pro** (UI verified live 2026-09-21; pill, attachments, Send/Stop buttons and chat markup re-checked 2026-09-28):
+The browser scripts enforce the current **Pro target: GPT-6 Pro** (UI verified live 2026-09-21; pill, attachments, Send/Stop buttons and chat markup re-checked 2026-09-28; whole submit/watch/audit path re-checked 2026-11-20 — the page now keeps hidden menus such as the sidebar's "Organize sidebar" mounted, with their own `menuitemradio`s, so every picker query in `lib/model_pill.mjs` is scoped to the visible model menu):
 
 1. **Model family:** the newest family. Until early October 2026 that was the `Latest` radio; since 2026-10-12 the radios read `GPT-6`, `GPT-5.6 Sol`, `GPT-5.5`, with no `Latest` row, and the gate picks `Latest` when present, else the highest `GPT-N` radio at or above `MPP_MIN_MODEL_VERSION`. The radios sit in the picker's advanced view, reached through the `Select model` header row.
 2. **Power:** the top step of the 5-step `Power` slider, labelled `Pro` ("Pro, 5 of 5").
